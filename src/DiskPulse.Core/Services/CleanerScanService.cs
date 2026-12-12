@@ -50,25 +50,20 @@ public sealed class CleanerScanService
         {
             var drives = NormalizeDrives(selectedDrives);
             var userRoots = _scanRootsProvider.BuildUserCleanupCategorizedRoots(drives);
-            var userTemp = ScanMany(userRoots, "Временные файлы и кэш пользователя", cancellationToken, progress, _scanRootsProvider);
+            var userTemp = ScanMany(userRoots, "Временные файлы и кэш пользователя", cancellationToken, progress, _scanRootsProvider, permanentExclusions);
             var extraUserFiles = _scanRootsProvider.ScanExtraUserFiles(drives, cancellationToken);
             if (extraUserFiles.Count > 0)
             {
+                if (permanentExclusions is { Count: > 0 })
+                    extraUserFiles.RemoveAll(file => ExclusionListService.IsExcluded(file.Path, permanentExclusions));
                 userTemp.AddRange(extraUserFiles);
             }
 
             var systemRoots = _scanRootsProvider.BuildSystemCleanupCategorizedRoots(drives);
-            var windowsTemp = ScanMany(systemRoots, "Системные временные файлы", cancellationToken, progress, _scanRootsProvider);
+            var windowsTemp = ScanMany(systemRoots, "Системные временные файлы", cancellationToken, progress, _scanRootsProvider, permanentExclusions);
 
             var devRoots = _scanRootsProvider.BuildDevCacheCategorizedRoots(drives);
-            var devCaches = ScanMany(devRoots, "Кэш инструментов разработки", cancellationToken, progress, _scanRootsProvider);
-
-            if (permanentExclusions is { Count: > 0 })
-            {
-                userTemp = userTemp.Where(file => !ExclusionListService.IsExcluded(file.Path, permanentExclusions)).ToList();
-                windowsTemp = windowsTemp.Where(file => !ExclusionListService.IsExcluded(file.Path, permanentExclusions)).ToList();
-                devCaches = devCaches.Where(file => !ExclusionListService.IsExcluded(file.Path, permanentExclusions)).ToList();
-            }
+            var devCaches = ScanMany(devRoots, "Кэш инструментов разработки", cancellationToken, progress, _scanRootsProvider, permanentExclusions);
 
             var totalCount = userTemp.Count + windowsTemp.Count + devCaches.Count;
             var totalBytes = userTemp.Sum(file => file.Bytes) + windowsTemp.Sum(file => file.Bytes) + devCaches.Sum(file => file.Bytes);
@@ -244,7 +239,8 @@ public sealed class CleanerScanService
         string stage,
         CancellationToken cancellationToken,
         IProgress<ScanProgress>? progress,
-        IScanRootsProvider rootsProvider)
+        IScanRootsProvider rootsProvider,
+        IReadOnlyList<string>? exclusions)
     {
         var rootList = roots as IReadOnlyList<ScanRoot> ?? roots.ToArray();
         if (rootList.Count == 0)
@@ -276,7 +272,7 @@ public sealed class CleanerScanService
                         progress?.Report(new ScanProgress(stage, filesCount, bytesCount));
                     }
                 },
-                rootsProvider);
+                rootsProvider, exclusions);
 
             if (localFiles.Count > 0)
             {
@@ -306,10 +302,11 @@ public sealed class CleanerScanService
         string category,
         CancellationToken cancellationToken,
         Action<long>? onFileFound = null,
-        IScanRootsProvider? rootsProvider = null)
+        IScanRootsProvider? rootsProvider = null,
+        IReadOnlyList<string>? exclusions = null)
     {
         var files = new List<ScanFile>();
-        if (!Directory.Exists(path))
+        if ((exclusions is { Count: > 0 } && ExclusionListService.IsExcluded(path, exclusions)) || !Directory.Exists(path))
         {
             return files;
         }
@@ -321,18 +318,26 @@ public sealed class CleanerScanService
                 return files;
             }
 
+            bool ShouldVisit(ref FileSystemEntry entry)
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    return false;
+
+                var fullPath = entry.ToFullPath();
+                if (exclusions is { Count: > 0 } && ExclusionListService.IsExcluded(fullPath, exclusions))
+                    return false;
+
+                return rootsProvider is null || rootsProvider.ShouldIncludeScannedFile(path, fullPath, entry.FileName.ToString());
+            }
+
             var enumerable = new FileSystemEnumerable<ScanFile>(
                 path,
                 (ref FileSystemEntry entry) => new ScanFile(entry.ToFullPath(), entry.Length, category, entry.LastWriteTimeUtc.UtcDateTime),
                 ScanEnumerationOptions)
             {
                 ShouldIncludePredicate = (ref FileSystemEntry entry) =>
-                    !entry.IsDirectory &&
-                    (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
-                    (rootsProvider is null || rootsProvider.ShouldIncludeScannedFile(path, entry.ToFullPath(), entry.FileName.ToString())),
-                ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-                    (entry.Attributes & FileAttributes.ReparsePoint) == 0 &&
-                    (rootsProvider is null || rootsProvider.ShouldIncludeScannedFile(path, entry.ToFullPath(), entry.FileName.ToString()))
+                    !entry.IsDirectory && ShouldVisit(ref entry),
+                ShouldRecursePredicate = ShouldVisit
             };
 
             foreach (var file in enumerable)

@@ -17,7 +17,7 @@
         "type": "Direct",
         "requested": "[1.0.0, )",
         "resolved": "1.0.0",
-        "contentHash": "RIXgPbQxkeMG6UFkA8mRfT0oJZcpnYnh5WYRUNtsSZfIi3Bx5CAk5o0PTMTVTzof27iBB6wzUrme3b22c2KUGA==",
+        "contentHash": "qBjqpJBcCTMF499NyEEF3gtyrsq7zF/TJ/Iehhklw+5RY2e+XA0j2xsuOEZjOHLttt1YRpYd3l5KjZbNElHXRA==",
         "dependencies": {
           "Avalonia": "12.1.6"
         }

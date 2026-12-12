@@ -6,6 +6,33 @@ namespace Cleaner.Tests;
 public class CleanerScanServiceTests
 {
     [Fact]
+    public void ScanDirectory_ExclusionsApplyBeforeProgressAndRespectDirectoryBoundaries()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var skip = root.CreateSubdirectory("cache").FullName;
+            var keep = root.CreateSubdirectory("cache-other").FullName;
+            var single = Path.Combine(keep, "skip.txt");
+            var included = Path.Combine(keep, "keep.txt");
+            File.WriteAllText(Path.Combine(skip, "child.txt"), "hidden");
+            File.WriteAllText(single, "hidden");
+            File.WriteAllText(included, "ok");
+
+            var sizes = new List<long>();
+            var files = CleanerScanService.ScanDirectory(root.FullName, "test", default,
+                sizes.Add, exclusions: [skip, single]);
+            Assert.Equal(included, Assert.Single(files).Path);
+            Assert.Equal(2L, Assert.Single(sizes));
+            Assert.Empty(CleanerScanService.ScanDirectory(skip, "test", default, exclusions: [skip]));
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [Fact]
     public void NormalizeDrives_DedupesAndReducesToRoots()
     {
         if (OperatingSystem.IsWindows())

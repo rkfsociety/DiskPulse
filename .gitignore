@@ -7,3 +7,5 @@ dist/
 *.suo
 .packages/*.nupkg
 .packages/*.sha256
+.packages/contracts/
+.nuget-cache/
