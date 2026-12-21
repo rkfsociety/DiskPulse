@@ -50,7 +50,7 @@ try {
         $target = Join-Path $targetDirectory $name
         $source = Join-Path $transaction $name
         if ([System.IO.File]::Exists($target)) {
-            [System.IO.File]::Replace($source, $target, $null)
+            [System.IO.File]::Replace($source, $target, [System.Management.Automation.Language.NullString]::Value)
         }
         else { [System.IO.File]::Move($source, $target) }
         if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $hashes[$index]) {
