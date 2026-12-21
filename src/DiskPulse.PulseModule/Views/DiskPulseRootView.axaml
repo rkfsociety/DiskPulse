@@ -14,12 +14,13 @@
         <StyleInclude Source="avares://DiskPulse.PulseModule/Styles/DiskPulseTheme.axaml" />
     </UserControl.Styles>
 
-    <Grid ColumnDefinitions="228,*">
+    <Grid x:Name="RootLayout" ColumnDefinitions="228,*" RowDefinitions="Auto,*">
+        <WrapPanel x:Name="EmbeddedNavigation" Grid.Row="0" Grid.ColumnSpan="2" IsVisible="False" Margin="16,12,16,0" />
         <!-- Sidebar -->
-        <Border Grid.Column="0" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+        <Border x:Name="Sidebar" Grid.Row="1" Grid.Column="0" Background="{StaticResource PanelBackground}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
             <Grid RowDefinitions="Auto,*,Auto" Margin="14,14,14,16">
                 <StackPanel Grid.Row="0">
-                    <TextBlock Text="ОБЗОР" Foreground="#5A667E" FontSize="10.5" FontWeight="SemiBold" Margin="12,6,0,8" />
+                    <TextBlock Text="ОБЗОР" Foreground="#94A3B8" FontSize="10.5" FontWeight="SemiBold" Margin="12,6,0,8" />
 
                     <Button x:Name="HomeNavButton" Classes="nav-btn active" Click="HomeNavigation_Click">
                         <StackPanel Orientation="Horizontal" Spacing="10">
@@ -45,7 +46,7 @@
                         </StackPanel>
                     </Button>
 
-                    <TextBlock Text="ПРИЛОЖЕНИЕ" Foreground="#5A667E" FontSize="10.5" FontWeight="SemiBold" Margin="12,20,0,8" />
+                    <TextBlock Text="ПРИЛОЖЕНИЕ" Foreground="#94A3B8" FontSize="10.5" FontWeight="SemiBold" Margin="12,20,0,8" />
 
                     <Button x:Name="SettingsNavButton" Classes="nav-btn" Click="SettingsNavigation_Click">
                         <StackPanel Orientation="Horizontal" Spacing="10">
@@ -81,8 +82,9 @@
         </Border>
 
         <!-- Workspace View Area -->
-        <Grid Grid.Column="1" Margin="28,16,30,18">
-            <Grid x:Name="HomeView" RowDefinitions="Auto,Auto,Auto,*">
+        <Grid x:Name="Workspace" Grid.Row="1" Grid.Column="1" Margin="28,16,30,18">
+            <ScrollViewer x:Name="HomeScroller">
+            <Grid x:Name="HomeView" RowDefinitions="Auto,Auto,Auto,Auto" VerticalAlignment="Top" MaxWidth="1200">
                 <!-- Greeting Header -->
                 <Grid Grid.Row="0" Margin="0,0,0,14">
                     <StackPanel VerticalAlignment="Center">
@@ -96,7 +98,7 @@
 
                 <!-- Status & Disk Chart Card -->
                 <Border Grid.Row="1" Classes="card" Padding="22,18" Margin="0,0,0,14">
-                    <Grid ColumnDefinitions="*,420">
+                    <Grid x:Name="HeroGrid" ColumnDefinitions="*,420">
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                             <TextBlock Text="СОСТОЯНИЕ СИСТЕМЫ" Foreground="{StaticResource Muted}" FontSize="10.5" FontWeight="SemiBold" />
                             <TextBlock x:Name="StatusText" Text="Всё чисто" Foreground="{StaticResource Ink}" FontSize="23" FontWeight="Bold" Margin="0,4,0,0" />
@@ -126,7 +128,7 @@
                 </Border>
 
                 <!-- Summary Cards -->
-                <Grid Grid.Row="2" ColumnDefinitions="*,*,*" Margin="0,0,0,14">
+                <Grid x:Name="SummaryGrid" Grid.Row="2" ColumnDefinitions="*,*,*" Margin="0,0,0,14">
                     <Border Grid.Column="0" Classes="card" Padding="18,14" Margin="0,0,7,0">
                         <StackPanel>
                             <Grid>
@@ -142,10 +144,10 @@
                         <StackPanel>
                             <Grid>
                                 <TextBlock Text="Системный Temp" Foreground="{StaticResource Muted}" FontSize="12.5" VerticalAlignment="Center" />
-                                <Border Width="8" Height="8" CornerRadius="4" Background="#8576FF" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                <Border Width="8" Height="8" CornerRadius="4" Background="#38BDF8" HorizontalAlignment="Right" VerticalAlignment="Center" />
                             </Grid>
                             <TextBlock x:Name="WindowsTempValue" Text="—" Foreground="{StaticResource Ink}" FontSize="22" FontWeight="Bold" Margin="0,8,0,0" />
-                            <TextBlock x:Name="WindowsTempSubtitle" Text="Ожидает проверки" Foreground="#8576FF" FontSize="11.5" Margin="0,4,0,0" />
+                            <TextBlock x:Name="WindowsTempSubtitle" Text="Ожидает проверки" Foreground="#38BDF8" FontSize="11.5" Margin="0,4,0,0" />
                         </StackPanel>
                     </Border>
 
@@ -162,7 +164,7 @@
                 </Grid>
 
                 <!-- Action Card and Recent Activity -->
-                <Grid Grid.Row="3" ColumnDefinitions="1.15*,0.85*">
+                <Grid x:Name="ActionsGrid" Grid.Row="3" ColumnDefinitions="1.15*,0.85*">
                     <Border Grid.Column="0" Classes="card" Padding="20,16" Margin="0,0,7,0">
                         <Grid RowDefinitions="Auto,*,Auto">
                             <StackPanel Grid.Row="0">
@@ -194,6 +196,7 @@
                     </Border>
                 </Grid>
             </Grid>
+            </ScrollViewer>
 
             <ContentControl x:Name="PageHost" IsVisible="False" />
         </Grid>

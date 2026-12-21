@@ -51,6 +51,24 @@ public partial class DiskPulseRootView : UserControl
         InitializeComponent();
         _hostContext = hostContext;
         _isStandaloneHost = isStandaloneHost;
+        MakeResponsive(SummaryGrid, "*,*,*", 560);
+        MakeResponsive(ActionsGrid, "1.15*,0.85*", 650);
+        MakeResponsive(HeroGrid, "*,420", 720);
+        if (!isStandaloneHost)
+        {
+            Sidebar.IsVisible = false;
+            RootLayout.ColumnDefinitions[0].Width = new GridLength(0);
+            EmbeddedNavigation.IsVisible = true;
+            foreach (var original in new[] { HomeNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
+            {
+                string label = original == HomeNavButton ? "Главная" : original == ProgramsNavButton ? "Программы" :
+                    original == HistoryNavButton ? "История" : original == SettingsNavButton ? "Настройки" : "Помощь";
+                var button = new Button { Content = label, Margin = new Thickness(0, 0, 8, 8) };
+                button.Classes.Add("secondary-btn");
+                button.Click += (_, _) => original.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                EmbeddedNavigation.Children.Add(button);
+            }
+        }
 
         var dataDir = hostContext.ModuleDataDirectory;
         AppLogService.Configure(
@@ -94,6 +112,26 @@ public partial class DiskPulseRootView : UserControl
         _usageCts = null;
         _programsView?.DisposeResources();
         _programsView = null;
+    }
+
+    private static void MakeResponsive(Grid grid, string wideColumns, double threshold)
+    {
+        var margins = grid.Children.Select(child => child.Margin).ToArray();
+        bool compact = false;
+        grid.SizeChanged += (_, e) =>
+        {
+            bool next = e.NewSize.Width < threshold;
+            if (next == compact) return;
+            compact = next;
+            grid.ColumnDefinitions = new ColumnDefinitions(compact ? "*" : wideColumns);
+            grid.RowDefinitions = new RowDefinitions(compact ? string.Join(",", Enumerable.Repeat("Auto", grid.Children.Count)) : "Auto");
+            for (int i = 0; i < grid.Children.Count; i++)
+            {
+                Grid.SetColumn(grid.Children[i], compact ? 0 : i);
+                Grid.SetRow(grid.Children[i], compact ? i : 0);
+                grid.Children[i].Margin = compact ? new Thickness(0, 0, 0, 8) : margins[i];
+            }
+        };
     }
 
     public PulseStatusSummary? BuildStatusSummary()
@@ -451,7 +489,7 @@ public partial class DiskPulseRootView : UserControl
         SetActiveNavButton(HomeNavButton);
         PageHost.Content = null;
         PageHost.IsVisible = false;
-        HomeView.IsVisible = true;
+        HomeScroller.IsVisible = true;
         if (_lastScanResult is not null)
         {
             UpdateScanSummaryUI();
@@ -460,7 +498,7 @@ public partial class DiskPulseRootView : UserControl
 
     private void ShowSubView(Control view)
     {
-        HomeView.IsVisible = false;
+        HomeScroller.IsVisible = false;
         PageHost.Content = view;
         PageHost.IsVisible = true;
     }

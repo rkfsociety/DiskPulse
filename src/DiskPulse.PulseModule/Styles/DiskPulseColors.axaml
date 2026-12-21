@@ -1,17 +1,17 @@
 <ResourceDictionary xmlns="https://github.com/avaloniaui"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <SolidColorBrush x:Key="WindowBackground" Color="#0A0D14" />
-    <SolidColorBrush x:Key="PanelBackground" Color="#0F131D" />
-    <SolidColorBrush x:Key="CardBackground" Color="#121725" />
-    <SolidColorBrush x:Key="InnerCardBackground" Color="#0E121E" />
-    <SolidColorBrush x:Key="InputBackground" Color="#161D2B" />
-    <SolidColorBrush x:Key="Line" Color="#20283B" />
-    <SolidColorBrush x:Key="Ink" Color="#F4F6FB" />
-    <SolidColorBrush x:Key="Muted" Color="#8E9BB0" />
+    <SolidColorBrush x:Key="WindowBackground" Color="#0B1118" />
+    <SolidColorBrush x:Key="PanelBackground" Color="#101822" />
+    <SolidColorBrush x:Key="CardBackground" Color="#151F2C" />
+    <SolidColorBrush x:Key="InnerCardBackground" Color="#101822" />
+    <SolidColorBrush x:Key="InputBackground" Color="#1B2736" />
+    <SolidColorBrush x:Key="Line" Color="#253549" />
+    <SolidColorBrush x:Key="Ink" Color="#F1F5F9" />
+    <SolidColorBrush x:Key="Muted" Color="#94A3B8" />
     <SolidColorBrush x:Key="MutedHover" Color="#1D2436" />
-    <SolidColorBrush x:Key="Purple" Color="#8576FF" />
-    <SolidColorBrush x:Key="PurpleHover" Color="#9386FF" />
-    <SolidColorBrush x:Key="PurpleLight" Color="#211D3B" />
+    <SolidColorBrush x:Key="Purple" Color="#38BDF8" />
+    <SolidColorBrush x:Key="PurpleHover" Color="#7DD3FC" />
+    <SolidColorBrush x:Key="PurpleLight" Color="#16324A" />
     <SolidColorBrush x:Key="AccentTeal" Color="#38B2AC" />
     <SolidColorBrush x:Key="AccentGreen" Color="#34D399" />
     <SolidColorBrush x:Key="AccentOrange" Color="#EF8E5B" />
@@ -19,7 +19,7 @@
     <SolidColorBrush x:Key="Danger" Color="#EF4444" />
 
     <LinearGradientBrush x:Key="PrimaryGradient" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Color="#7C6BFF" Offset="0" />
-        <GradientStop Color="#6353EE" Offset="1" />
+        <GradientStop Color="#38BDF8" Offset="0" />
+        <GradientStop Color="#0EA5E9" Offset="1" />
     </LinearGradientBrush>
 </ResourceDictionary>

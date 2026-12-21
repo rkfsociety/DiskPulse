@@ -80,12 +80,12 @@
         <Setter Property="Background" Value="#171D2D" />
     </Style>
     <Style Selector="Button.nav-btn.active">
-        <Setter Property="Background" Value="#211D3D" />
+        <Setter Property="Background" Value="#16324A" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Button.nav-btn.active /template/ ContentPresenter">
-        <Setter Property="Background" Value="#211D3D" />
+        <Setter Property="Background" Value="#16324A" />
     </Style>
 
     <Style Selector="Button.col-header">
