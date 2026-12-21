@@ -144,13 +144,8 @@ public partial class SettingsView : UserControl
                 return;
             }
 
-            var useInstallerUpdate = _installerService.IsInnoInstalled;
-            if (useInstallerUpdate && (release.Installer is null || release.InstallerChecksum is null))
-                throw new InvalidDataException("Релиз не содержит проверяемого установщика.");
             UpdateStatusText.Text = $"Доступна версия {release.Version}.";
-            var confirmPrompt = useInstallerUpdate
-                ? $"Доступна версия {release.Version}. Скачать установщик, проверить SHA-256 и обновить DiskPulse?"
-                : $"Доступна версия {release.Version}. Скачать, проверить SHA-256 и установить её в профиль пользователя?";
+            var confirmPrompt = $"Доступна версия {release.Version}. Скачать, проверить SHA-256 и обновить текущую копию?";
             var install = await _hostContext.Dialogs.ConfirmAsync(
                 "Обновление DiskPulse",
                 confirmPrompt,
@@ -164,18 +159,9 @@ public partial class SettingsView : UserControl
             var progress = new Progress<int>(percent => UpdateStatusText.Text = $"Загрузка обновления {release.Version}: {percent}%...");
             UpdateStatusText.Text = $"Загрузка обновления {release.Version}...";
 
-            if (useInstallerUpdate)
-            {
-                var downloadedInstaller = await _updateService.DownloadAndVerifyInstallerAsync(release, progress);
-                UpdateStatusText.Text = "Запускаем установщик обновления DiskPulse...";
-                _installerService.StartInstallerUpdate(downloadedInstaller);
-            }
-            else
-            {
-                var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress);
-                UpdateStatusText.Text = "Запускаем обновление DiskPulse...";
-                _installerService.StartInstall(downloadedExecutable);
-            }
+            var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress);
+            UpdateStatusText.Text = "Запускаем обновление DiskPulse...";
+            _installerService.StartInstall(downloadedExecutable, expectedVersion: release.Version);
 
             Environment.Exit(0);
         }
@@ -220,7 +206,7 @@ public partial class SettingsView : UserControl
         try
         {
             staged = _installerService.StageCurrentExecutable();
-            _installerService.StartInstall(staged);
+            _installerService.StartInstall(staged, installToDefault: true);
             Environment.Exit(0);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)

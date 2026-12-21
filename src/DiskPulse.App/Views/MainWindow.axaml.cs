@@ -29,6 +29,7 @@ public partial class MainWindow : Window
             _module = new DiskPulseModule(isStandaloneHost: true);
             await _module.InitializeAsync(_hostContext);
             ModuleHost.Content = _module.CreateView();
+            UpdateInstallerService.ConfirmStartup(Environment.GetCommandLineArgs());
 
             var installerService = new UpdateInstallerService();
             installerService.CleanupStaleUpdates();

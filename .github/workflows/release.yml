@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: diskpulse-release
@@ -190,6 +191,12 @@ jobs:
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+      - name: Wait for Windows and Linux CI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/wait-ci.ps1
       - name: Download Windows release files
         uses: actions/download-artifact@v8
         with:
@@ -328,14 +335,4 @@ jobs:
               throw error;
             }
 
-            const oldReleases = versionReleases.filter(item => item.name !== tagName && compare(item.parsed, currentVersion) <= 0);
-            for (const item of oldReleases) {
-              await github.rest.repos.deleteRelease({ owner, repo, release_id: item.release.id });
-              core.info(`Deleted old release ${item.name}`);
-            }
-            const oldTags = versionTags.filter(item => item.name !== tagName && compare(item.parsed, currentVersion) <= 0);
-            for (const item of oldTags) {
-              await github.rest.git.deleteRef({ owner, repo, ref: item.ref.slice('refs/'.length) });
-              core.info(`Deleted old tag ${item.name}`);
-            }
-            core.notice(`Published ${tagName}; removed ${oldReleases.length} old releases and ${oldTags.length} old tags.`);
+            core.notice("Previous releases and tags are preserved.");

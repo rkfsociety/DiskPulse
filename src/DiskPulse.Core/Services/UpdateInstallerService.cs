@@ -65,14 +65,15 @@ public sealed class UpdateInstallerService
         return stagedPath;
     }
 
-    public void StartInstall(string stagedExecutablePath)
+    public void StartInstall(string stagedExecutablePath, bool installToDefault = false, CleanerVersion? expectedVersion = null)
     {
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("Автоматическое самообновление exe поддерживается только на Windows.");
         }
 
-        var targetPath = Path.GetFullPath(TargetExecutablePath);
+        var targetPath = Path.GetFullPath(installToDefault ? TargetExecutablePath : CurrentExecutablePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
         var packagePath = Path.GetFullPath(stagedExecutablePath);
         if (!File.Exists(packagePath))
         {
@@ -88,57 +89,75 @@ public sealed class UpdateInstallerService
         var helperFile = Path.Combine(Path.GetDirectoryName(packagePath)!, "DiskPulse.Helper.exe");
         if (Path.GetFileName(packagePath) != ExecutableFileName || !File.Exists(helperFile))
             throw new InvalidDataException("В пакете отсутствует помощник DiskPulse.");
+        if (expectedVersion is { } expected)
+        {
+            foreach (var file in new[] { packagePath, helperFile })
+            {
+                var version = FileVersionInfo.GetVersionInfo(file);
+                if (new CleanerVersion(version.FileMajorPart, version.FileMinorPart, version.FileBuildPart) != expected)
+                    throw new InvalidDataException("Версия файла не соответствует релизу.");
+            }
+        }
         var appHash = PortableUpdatePackage.Hash(packagePath);
         var helperHash = PortableUpdatePackage.Hash(helperFile);
+        LaunchUpdate(targetPath, packagePath, appHash, helperHash, recover: false, createShortcut: installToDefault);
+    }
+
+    public static bool RecoverIfNeeded(string[] args)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        var exe = Environment.ProcessPath;
+        if (exe is null || !string.Equals(Path.GetFileName(exe), ExecutableFileName, StringComparison.OrdinalIgnoreCase)) return false;
+        var transaction = Path.Combine(Path.GetDirectoryName(exe)!, ".diskpulse-update");
+        if (!Directory.Exists(transaction)) return false;
+        int index = Array.IndexOf(args, "--update-ack");
+        var token = Path.Combine(transaction, "token");
+        if (index >= 0 && index + 1 < args.Length && File.Exists(token) && File.ReadAllText(token) == args[index + 1]) return false;
+        new UpdateInstallerService().LaunchUpdate(exe, null, null, null, recover: true);
+        return true;
+    }
+
+    public static void ConfirmStartup(string[] args)
+    {
+        if (!OperatingSystem.IsWindows() || Environment.ProcessPath is not { } exe) return;
+        int index = Array.IndexOf(args, "--update-ack");
+        if (index < 0 || index + 1 >= args.Length || !Guid.TryParseExact(args[index + 1], "N", out _)) return;
+        var transaction = Path.Combine(Path.GetDirectoryName(exe)!, ".diskpulse-update");
+        var token = Path.Combine(transaction, "token");
+        if (File.Exists(token) && File.ReadAllText(token) == args[index + 1])
+            File.WriteAllText(Path.Combine(transaction, "healthy"), args[index + 1]);
+    }
+
+    private void LaunchUpdate(string targetPath, string? packagePath, string? appHash, string? helperHash, bool recover, bool createShortcut = false)
+    {
         var localData = Path.GetFullPath(DataRoot);
         var helperDirectory = Path.Combine(localData, "installer", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(helperDirectory);
         var helperPath = Path.Combine(helperDirectory, "apply-update.ps1");
         using (var resource = typeof(UpdateInstallerService).Assembly.GetManifestResourceStream(InstallerResourceName)
-            ?? throw new InvalidOperationException("Не найден встроенный помощник установки DiskPulse."))
+            ?? throw new InvalidOperationException("Не найден помощник обновления DiskPulse."))
         using (var reader = new StreamReader(resource, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
-        {
-            File.WriteAllText(helperPath, reader.ReadToEnd(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        }
+            File.WriteAllText(helperPath, reader.ReadToEnd(), new UTF8Encoding(true));
 
-        var startInfo = new ProcessStartInfo
+        var info = new ProcessStartInfo
         {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden
+            UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
         };
-        foreach (var argument in new[]
-        {
-            "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", helperPath,
-            "-ProcessId", Environment.ProcessId.ToString(),
-            "-PackagePath", packagePath,
-            "-TargetPath", targetPath,
-            "-AppHash", appHash,
-            "-HelperHash", helperHash,
-            "-ShortcutPath", GetStartMenuShortcutPath(),
-            "-FallbackPath", CurrentExecutablePath,
-            "-FailureMarkerPath", InstallFailureMarkerPath,
-            "-LogPath", Path.Combine(localData, "app.log")
-        })
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
+        foreach (var arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath,
+            "-ProcessId", Environment.ProcessId.ToString(), "-TargetPath", targetPath, "-LogPath", Path.Combine(localData, "app.log"),
+            "-FailureMarkerPath", InstallFailureMarkerPath, "-CleanupScript" }) info.ArgumentList.Add(arg);
+        if (recover) info.ArgumentList.Add("-Recover");
+        else
+            foreach (var arg in new[] { "-PackagePath", packagePath!, "-AppHash", appHash!, "-HelperHash", helperHash! })
+                info.ArgumentList.Add(arg);
+        if (createShortcut) { info.ArgumentList.Add("-ShortcutPath"); info.ArgumentList.Add(GetStartMenuShortcutPath()); }
         try
         {
-            using var process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Не удалось запустить помощник установки DiskPulse.");
-            if (process.WaitForExit(500))
-            {
-                throw new InvalidOperationException($"Помощник установки DiskPulse завершился до начала обновления (код {process.ExitCode}).");
-            }
+            using var process = Process.Start(info) ?? throw new InvalidOperationException("Не удалось запустить обновление.");
+            if (process.WaitForExit(500)) throw new InvalidOperationException($"Помощник обновления завершился с кодом {process.ExitCode}.");
         }
-        catch
-        {
-            DeleteHelperDirectory(helperDirectory);
-            throw;
-        }
+        catch { DeleteHelperDirectory(helperDirectory); throw; }
     }
 
     public void StartInstallerUpdate(string stagedInstallerPath)

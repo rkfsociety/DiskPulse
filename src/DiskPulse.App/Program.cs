@@ -10,6 +10,7 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (UpdateInstallerService.RecoverIfNeeded(args)) return 0;
         if (args.Contains("--startup-smoke-test", StringComparer.OrdinalIgnoreCase))
         {
             return RunStartupSmokeTest();
