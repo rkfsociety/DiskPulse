@@ -18,6 +18,7 @@ public partial class SettingsView : UserControl
     private readonly UpdateService _updateService = new();
     private readonly UpdateInstallerService _installerService = new();
     private bool _updateOperationInProgress;
+    private string? _releaseTag;
     private bool _initializing = true;
 
     public SettingsView()
@@ -108,6 +109,31 @@ public partial class SettingsView : UserControl
 
     private void DrivesButton_Click(object? sender, RoutedEventArgs e) => _openDrives();
 
+    private void ReleaseNotesButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_releaseTag is null) return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                "https://github.com/rkfsociety/DiskPulse/releases/tag/" + _releaseTag) { UseShellExecute = true });
+        }
+        catch (Exception ex) { UpdateStatusText.Text = $"Не удалось открыть релиз: {ex.Message}"; }
+    }
+
+    private void OpenLogsButton_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string path = _hostContext.ModuleDataDirectory;
+            Directory.CreateDirectory(path);
+            var info = OperatingSystem.IsWindows()
+                ? new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true }
+                : new System.Diagnostics.ProcessStartInfo("xdg-open") { ArgumentList = { path }, UseShellExecute = false };
+            System.Diagnostics.Process.Start(info);
+        }
+        catch (Exception ex) { UpdateStatusText.Text = $"Не удалось открыть журналы: {ex.Message}"; }
+    }
+
     private async void CheckUpdatesButton_Click(object? sender, RoutedEventArgs e)
     {
         if (_updateOperationInProgress || !_isStandaloneHost)
@@ -121,6 +147,8 @@ public partial class SettingsView : UserControl
         try
         {
             var release = await _updateService.GetLatestReleaseAsync();
+            _releaseTag = release?.TagName;
+            ReleaseNotesButton.IsEnabled = _releaseTag is not null;
             if (release is null)
             {
                 UpdateStatusText.Text = "Опубликованных релизов пока нет.";
@@ -130,7 +158,7 @@ public partial class SettingsView : UserControl
 
             if (release.Version.CompareTo(CleanerVersion.Current) <= 0)
             {
-                UpdateStatusText.Text = $"Установлена последняя версия {CleanerVersion.Current}.";
+                UpdateStatusText.Text = $"Установлена последняя версия {CleanerVersion.Current}. Проверено {DateTime.Now:dd.MM.yyyy HH:mm:ss}.";
                 await _hostContext.Dialogs.ShowInfoAsync("Обновления DiskPulse", $"Установлена последняя версия {CleanerVersion.Current}.");
                 return;
             }
@@ -144,7 +172,7 @@ public partial class SettingsView : UserControl
                 return;
             }
 
-            UpdateStatusText.Text = $"Доступна версия {release.Version}.";
+            UpdateStatusText.Text = $"Доступна версия {release.Version}. Проверено {DateTime.Now:dd.MM.yyyy HH:mm:ss}.";
             var confirmPrompt = $"Доступна версия {release.Version}. Скачать, проверить SHA-256 и обновить текущую копию?";
             var install = await _hostContext.Dialogs.ConfirmAsync(
                 "Обновление DiskPulse",
@@ -161,17 +189,27 @@ public partial class SettingsView : UserControl
 
             if (PulseInstallation.InstalledUpdate.IsInstalled("B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37"))
             {
-                PulseInstallation.InstalledUpdate.Start("DiskPulse", "B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37",
-                    "DiskPulse-Setup.exe", "DiskPulse.exe", new Version(release.Version.Major, release.Version.Minor, release.Version.Patch));
+                var installedProgress = new Progress<(long Bytes, long? Total)>(p =>
+                {
+                    string total = p.Total is > 0 ? $" / {p.Total.Value / 1048576.0:F1} МиБ ({100.0 * p.Bytes / p.Total.Value:F0}%)" : "";
+                    UpdateStatusText.Text = $"Скачивание: {p.Bytes / 1048576.0:F1} МиБ{total}";
+                });
+                await PulseInstallation.InstalledUpdate.StartAsync("DiskPulse", "B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37",
+                    "DiskPulse-Setup.exe", "DiskPulse.exe", new Version(release.Version.Major, release.Version.Minor, release.Version.Patch), installedProgress);
                 Environment.Exit(0);
             }
-            var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress);
+            var transfer = new Progress<(long Bytes, long? Total)>(p =>
+            {
+                string total = p.Total is > 0 ? $" / {p.Total.Value / 1048576.0:F1} МиБ ({100.0 * p.Bytes / p.Total.Value:F0}%)" : "";
+                UpdateStatusText.Text = $"Скачивание: {p.Bytes / 1048576.0:F1} МиБ{total}";
+            });
+            var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress, transfer: transfer);
             UpdateStatusText.Text = "Запускаем обновление DiskPulse...";
             _installerService.StartInstall(downloadedExecutable, expectedVersion: release.Version);
 
             Environment.Exit(0);
         }
-        catch (Exception ex) when (ex is UpdateException or InvalidDataException or InvalidOperationException or IOException)
+        catch (Exception ex)
         {
             _hostContext.Logger.Error("Ошибка проверки/установки обновлений", ex);
             UpdateStatusText.Text = ex.Message;
@@ -236,6 +274,7 @@ public partial class SettingsView : UserControl
     {
         _updateOperationInProgress = inProgress;
         CheckUpdatesButton.IsEnabled = !inProgress;
+        CheckUpdatesButton.Content = inProgress ? "Обновляю…" : "Проверить обновления";
         if (!inProgress && _isStandaloneHost && OperatingSystem.IsWindows())
         {
             InstallCurrentButton.IsEnabled = _installerService.CanInstallCurrentExecutable;

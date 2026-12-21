@@ -1,5 +1,5 @@
-param([string]$Product, [string]$AppId, [string]$SetupName, [string]$Executable,
-      [string]$Version, [int]$ParentId, [string]$TargetDirectory)
+﻿param([string]$Product, [string]$AppId, [string]$SetupName, [string]$Executable,
+      [string]$Version, [int]$ParentId, [string]$TargetDirectory, [string]$SetupPath)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ($Product -notin @('PCPulse','MemPulse','DiskPulse','NetPulse') -or
@@ -13,17 +13,27 @@ $logs = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ($Produ
 function Write-UpdateLog([string]$message) {
     [IO.File]::AppendAllText((Join-Path $logs 'installed-update.log'), "[$([DateTime]::UtcNow.ToString('o'))] $message`r`n")
 }
+# Windows PowerShell 5.1 runs on .NET Framework, which lacks IsPathFullyQualified.
+function Test-AbsoluteWindowsPath([string]$path) {
+    return ![string]::IsNullOrWhiteSpace($path) -and $path -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$))'
+}
 function Get-Registration {
     $entry = Get-ItemProperty -LiteralPath $key
     $uninstaller = ([string]$entry.UninstallString).Trim('"')
-    if (![IO.Path]::IsPathFullyQualified($uninstaller) -or
+    if (!(Test-AbsoluteWindowsPath $uninstaller) -or
         ![string]::Equals([IO.Path]::GetDirectoryName($uninstaller), $target, [StringComparison]::OrdinalIgnoreCase) -or
         ![IO.File]::Exists($uninstaller) -or [IO.Path]::GetFileName($uninstaller) -notmatch '^unins\d+\.exe$') {
         throw 'Регистрация деинсталлятора не соответствует каталогу.'
     }
     return $entry
 }
-function Save-VerifiedSetup([string]$releaseVersion, [string]$destination) {
+function Get-Sha256([string]$file) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($file)
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+function Save-VerifiedSetup([string]$releaseVersion, [string]$destination, [string]$source) {
     $headers = @{ 'User-Agent' = 'PulseFam-InstalledUpdater'; Accept = 'application/vnd.github+json' }
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rkfsociety/$Product/releases/tags/v$releaseVersion" -Headers $headers -TimeoutSec 60
     $asset = @($release.assets | Where-Object name -CEQ $SetupName)
@@ -45,8 +55,9 @@ function Save-VerifiedSetup([string]$releaseVersion, [string]$destination) {
         if ($lines.Count -ne 1) { throw 'Некорректная контрольная сумма.' }
         $hash = ($lines[0] -split '\s+')[0]
     }
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $destination -TimeoutSec 300
-    if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $hash) { throw 'Ошибка SHA-256.' }
+    if ($source) { [IO.File]::Copy($source, $destination, $false) }
+    else { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $destination -TimeoutSec 300 }
+    if ((Get-Sha256 $destination) -ne $hash) { throw 'Ошибка SHA-256.' }
 }
 function Invoke-Setup([string]$file) {
     $info = [Diagnostics.ProcessStartInfo]::new($file)
@@ -77,21 +88,37 @@ try {
     $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
     if ($parent -and !$parent.WaitForExit(60000)) { throw 'Приложение не завершилось.' }
     $parentExited = $true
+    Write-UpdateLog "Основной процесс завершён. Проверяю регистрацию и готовлю установщики."
     $previous = [string](Get-Registration).DisplayVersion
     if ($previous -notmatch '^\d+\.\d+\.\d+$' -or [version]$Version -le [version]$previous) { throw 'Некорректная версия обновления.' }
     [IO.Directory]::CreateDirectory($work) | Out-Null
     $oldSetup = Join-Path $work 'previous.exe'
     $newSetup = Join-Path $work 'new.exe'
     Save-VerifiedSetup $previous $oldSetup
-    Save-VerifiedSetup $Version $newSetup
+    Write-UpdateLog "Предыдущий установщик проверен."
+    Save-VerifiedSetup $Version $newSetup $SetupPath
+    Write-UpdateLog "Установщик $Version скачан, SHA-256 подтверждён."
     $started = $true
+    Write-UpdateLog "Запускаю Inno Setup для $Version."
     Invoke-Setup $newSetup
+    Write-UpdateLog "Inno Setup завершился с кодом 0."
     if ((Get-Registration).DisplayVersion -ne $Version) { throw 'Версия регистрации не обновилась.' }
+    $installedFile = Join-Path $target $Executable
+    $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedFile)
+    if ($fileVersion.FileMajorPart -ne ([version]$Version).Major -or
+        $fileVersion.FileMinorPart -ne ([version]$Version).Minor -or
+        $fileVersion.FileBuildPart -ne ([version]$Version).Build) { throw 'Версия исполняемого файла не обновилась.' }
+    Write-UpdateLog "Регистрация и файл подтверждены: $Version."
     $child = Start-Process -FilePath (Join-Path $target $Executable) -PassThru
     if ($child.WaitForExit(10000)) { throw 'Новая версия завершилась при запуске.' }
-    Write-UpdateLog "Обновление $previous -> $Version завершено."
+    Write-UpdateLog "Обновление $previous -> $Version завершено, новый процесс PID $($child.Id)."
+    $failureFile = Join-Path $logs "failed-update-version.txt"
+    if ([IO.File]::Exists($failureFile)) { [IO.File]::Delete($failureFile) }
 } catch {
     Write-UpdateLog "Ошибка: $($_.Exception.Message)"
+    if ($locked -and $parentExited) {
+        try { [IO.File]::WriteAllText((Join-Path $logs "failed-update-version.txt"), $Version) } catch { Write-UpdateLog "Не удалось сохранить состояние ошибки: $($_.Exception.Message)" }
+    }
     if ($started -and !$setupRunning) {
         try {
             if ($child -and !$child.HasExited) { $child.Kill(); $child.WaitForExit(10000) | Out-Null }

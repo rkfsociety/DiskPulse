@@ -8,9 +8,9 @@ namespace Cleaner.App;
 
 internal sealed class StandaloneHostContext : IPulseHostContext
 {
-    public StandaloneHostContext(IPulseDialogService dialogs)
+    public StandaloneHostContext(IPulseDialogService dialogs, string? dataDirectory = null)
     {
-        ModuleDataDirectory = CleanerPaths.GetDefaultStandaloneDataDirectory();
+        ModuleDataDirectory = dataDirectory ?? CleanerPaths.GetDefaultStandaloneDataDirectory();
         Directory.CreateDirectory(ModuleDataDirectory);
         AppLogService.Configure(ModuleDataDirectory);
 

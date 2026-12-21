@@ -89,6 +89,7 @@ public partial class ProgramsView : UserControl
     {
         _isLoading = loading;
         RefreshButton.IsEnabled = !loading && !_isUninstalling;
+        RefreshButton.Content = loading ? "Обновляю…" : "Обновить";
         ExportProgramsButton.IsEnabled = !loading && _filteredPrograms.Count > 0;
         UpdateSelectionActions();
     }

@@ -38,7 +38,8 @@ internal static class Program
         {
             var version = CleanerVersion.Current;
             var dialogs = new SmokeDialogService();
-            var context = new StandaloneHostContext(dialogs);
+            var directory = Directory.CreateTempSubdirectory("diskpulse-smoke-").FullName;
+            var context = new StandaloneHostContext(dialogs, directory);
             var module = new DiskPulseModule(isStandaloneHost: true);
 
             if (module.Descriptor.Id != "diskpulse" || module.Descriptor.ContractVersion != PulseContractVersion.Current)
@@ -69,6 +70,7 @@ internal static class Program
             }
 
             module.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Directory.Delete(directory, recursive: true);
             Console.WriteLine($"DiskPulse startup smoke test OK ({version}, platform={PulseContractVersion.GetCurrentPlatform()})");
             return 0;
         }

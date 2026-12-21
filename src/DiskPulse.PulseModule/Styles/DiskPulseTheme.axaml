@@ -63,6 +63,15 @@
         <Setter Property="Opacity" Value="0.45" />
     </Style>
 
+    <Style Selector="Button.primary-btn:pressed /template/ ContentPresenter, Button.secondary-btn:pressed /template/ ContentPresenter">
+        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="Foreground" Value="#F1F5F9" />
+    </Style>
+    <Style Selector="Button.primary-btn:focus /template/ ContentPresenter, Button.secondary-btn:focus /template/ ContentPresenter">
+        <Setter Property="BorderBrush" Value="#38BDF8" />
+        <Setter Property="BorderThickness" Value="1" />
+    </Style>
+
     <Style Selector="Button.nav-btn">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{StaticResource Muted}" />

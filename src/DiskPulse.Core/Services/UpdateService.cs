@@ -182,12 +182,12 @@ public sealed class UpdateService
         DownloadAndVerifyAssetAsync(release.Executable, release.Checksum, ExecutableAssetName, downloadProgress, cancellationToken);
 
     public async Task<string> DownloadAndVerifyPortableAsync(
-        CleanerRelease release, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
+        CleanerRelease release, IProgress<int>? progress = null, CancellationToken cancellationToken = default, IProgress<(long Bytes, long? Total)>? transfer = null)
     {
         if (release.Portable is null || release.PortableChecksum is null)
             throw new InvalidDataException("Релиз не содержит проверяемого portable-пакета с помощником.");
         var archive = await DownloadAndVerifyAssetAsync(release.Portable, release.PortableChecksum,
-            "DiskPulse-win-x64.zip", progress, cancellationToken);
+            "DiskPulse-win-x64.zip", progress, cancellationToken, transfer);
         return PortableUpdatePackage.Extract(archive);
     }
 
@@ -209,7 +209,7 @@ public sealed class UpdateService
         UpdateAsset checksumAsset,
         string fileName,
         IProgress<int>? downloadProgress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IProgress<(long Bytes, long? Total)>? transfer = null)
     {
         var updateRoot = Path.Combine(
             CleanerPaths.GetDefaultStandaloneDataDirectory(),
@@ -231,7 +231,7 @@ public sealed class UpdateService
                 throw new InvalidDataException("Файл SHA-256 релиза имеет неверный формат.");
             }
 
-            await DownloadFileAsync(fileAsset.DownloadUri, destinationPath, downloadProgress, transferToken);
+            await DownloadFileAsync(fileAsset.DownloadUri, destinationPath, downloadProgress, transferToken, transfer);
             await using var fileStream = File.OpenRead(destinationPath);
             var actualHash = await SHA256.HashDataAsync(fileStream, transferToken);
             var expectedBytes = Convert.FromHexString(expectedHash);
@@ -298,7 +298,7 @@ public sealed class UpdateService
         return Encoding.UTF8.GetString(buffer, 0, total);
     }
 
-    private static async Task<string> DownloadFileAsync(Uri uri, string destination, IProgress<int>? progress, CancellationToken cancellationToken)
+    private static async Task<string> DownloadFileAsync(Uri uri, string destination, IProgress<int>? progress, CancellationToken cancellationToken, IProgress<(long Bytes, long? Total)>? transfer)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
@@ -322,10 +322,12 @@ public sealed class UpdateService
                 {
                     lastReportedPercent = percent;
                     progress?.Report(Math.Min(percent, 100));
+                    transfer?.Report((total, contentLength));
                 }
             }
         }
 
+        transfer?.Report((total, contentLength));
         if (output.Length == 0)
         {
             throw new InvalidDataException($"GitHub вернул пустой файл {Path.GetFileName(destination)}.");

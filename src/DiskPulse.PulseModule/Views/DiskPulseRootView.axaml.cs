@@ -49,6 +49,7 @@ public partial class DiskPulseRootView : UserControl
     public DiskPulseRootView(IPulseHostContext hostContext, bool isStandaloneHost)
     {
         InitializeComponent();
+
         _hostContext = hostContext;
         _isStandaloneHost = isStandaloneHost;
         MakeResponsive(SummaryGrid, "*,*,*", 560);
@@ -513,6 +514,13 @@ public partial class DiskPulseRootView : UserControl
 
     private void ScanButton_Click(object? sender, RoutedEventArgs e) => _ = RunScanAsync();
 
+    private void CancelScanButton_Click(object? sender, RoutedEventArgs e)
+    {
+        _activeOperationCts?.Cancel();
+        CancelScanButton.IsEnabled = false;
+        StatusDetails.Text = "Отменяю проверку…";
+    }
+
     private async Task RunScanAsync()
     {
         if (_isBusy)
@@ -525,6 +533,8 @@ public partial class DiskPulseRootView : UserControl
         _activeOperationCts?.Dispose();
         _activeOperationCts = new CancellationTokenSource();
         var token = _activeOperationCts.Token;
+        CancelScanButton.IsVisible = true;
+        CancelScanButton.IsEnabled = true;
 
         var progress = new Progress<ScanProgress>(p =>
         {
@@ -541,14 +551,18 @@ public partial class DiskPulseRootView : UserControl
         catch (OperationCanceledException)
         {
             StatusText.Text = "Проверка отменена";
+            StatusDetails.Text = "Результат проверки не изменён.";
         }
         catch (Exception ex)
         {
+            StatusText.Text = "Ошибка проверки";
+            StatusDetails.Text = ex.Message;
             _hostContext.Logger.Error("Ошибка сканирования", ex);
             await _hostContext.Dialogs.ShowErrorAsync("Ошибка проверки", ex.Message);
         }
         finally
         {
+            CancelScanButton.IsVisible = false;
             SetBusyState(false);
         }
     }
@@ -816,6 +830,7 @@ public partial class DiskPulseRootView : UserControl
         _isBusy = busy;
         ScanProgressBar.IsVisible = busy;
         ScanButton.IsEnabled = !busy;
+        ScanButton.Content = busy ? "Выполняется…" : "Начать проверку";
         DriveButton.IsEnabled = !busy;
         if (busy)
         {

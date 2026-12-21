@@ -14,6 +14,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Verify Windows PowerShell updater compatibility
+        shell: powershell
+        run: ./scripts/test-installed-updater-compat.ps1
       - name: Test update rollback and recovery
         timeout-minutes: 5
         shell: pwsh
