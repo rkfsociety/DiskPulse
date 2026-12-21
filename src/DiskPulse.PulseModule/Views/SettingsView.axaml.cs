@@ -67,7 +67,7 @@ public partial class SettingsView : UserControl
         else if (!OperatingSystem.IsWindows())
         {
             InstallCurrentButton.IsVisible = false;
-            UpdateStatusText.Text = "Проверка обновлений доступна на GitHub Releases.";
+            UpdateStatusText.Text = LinuxUpdateSources.Instructions();
         }
         else
         {
@@ -140,13 +140,13 @@ public partial class SettingsView : UserControl
                 UpdateStatusText.Text = $"Доступна новая версия {release.Version} на GitHub Releases.";
                 await _hostContext.Dialogs.ShowInfoAsync(
                     "Обновление DiskPulse",
-                    $"Доступна версия {release.Version}. Скачайте архив для Linux со страницы GitHub Releases.");
+                    $"Доступна версия {release.Version}. {LinuxUpdateSources.Instructions()}");
                 return;
             }
 
-            var useInstallerUpdate = _installerService.IsInnoInstalled &&
-                release.Installer is not null &&
-                release.InstallerChecksum is not null;
+            var useInstallerUpdate = _installerService.IsInnoInstalled;
+            if (useInstallerUpdate && (release.Installer is null || release.InstallerChecksum is null))
+                throw new InvalidDataException("Релиз не содержит проверяемого установщика.");
             UpdateStatusText.Text = $"Доступна версия {release.Version}.";
             var confirmPrompt = useInstallerUpdate
                 ? $"Доступна версия {release.Version}. Скачать установщик, проверить SHA-256 и обновить DiskPulse?"
@@ -172,7 +172,7 @@ public partial class SettingsView : UserControl
             }
             else
             {
-                var downloadedExecutable = await _updateService.DownloadAndVerifyAsync(release, progress);
+                var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress);
                 UpdateStatusText.Text = "Запускаем обновление DiskPulse...";
                 _installerService.StartInstall(downloadedExecutable);
             }

@@ -75,7 +75,7 @@ public sealed class ResidualCleanupService : IResidualCleanupService
         foreach (var file in fileList)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var attempt = _safeDeleteService.TryDelete(file.Path, file.Root);
+            var attempt = _safeDeleteService.TryDelete(file.Path, file.Root, snapshot: new FileSnapshot(file.Size, file.LastWriteTimeUtc));
             if (attempt.Succeeded)
             {
                 deleted++;
@@ -93,7 +93,7 @@ public sealed class ResidualCleanupService : IResidualCleanupService
             }
         }
 
-        RemoveEmptyDirectories(fileList, cancellationToken);
+        // Leave directories intact: paths can change after file deletion.
         progress?.Report(new CleanupProgress("Удаление остатков", deleted, skipped, bytes));
         return new ResidualCleanupResult(deleted, skipped, bytes, skippedByReason);
     }
@@ -198,9 +198,9 @@ public sealed class ResidualCleanupService : IResidualCleanupService
     internal static IReadOnlyList<string> GetRoots(InstalledProgram program)
     {
         var roots = new List<string>();
-        AddInstallRoot(roots, program.InstallLocation);
-
         var installLeaf = GetLeaf(program.InstallLocation);
+        if (IsRelatedName(installLeaf, installLeaf, program.Name) && IsDedicatedWindowsInstall(program.InstallLocation))
+            AddInstallRoot(roots, program.InstallLocation);
         if (string.IsNullOrWhiteSpace(installLeaf))
         {
             return roots;
@@ -224,6 +224,27 @@ public sealed class ResidualCleanupService : IResidualCleanupService
         }
 
         return roots.Distinct(CleanerPaths.PathComparer).ToArray();
+    }
+
+    private static bool IsDedicatedWindowsInstall(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
+        try
+        {
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+            var leaf = GetLeaf(path);
+            if (new[] { "Common Files", "WindowsApps", "Windows Defender", "Internet Explorer" }
+                .Contains(leaf, StringComparer.OrdinalIgnoreCase)) return false;
+            var bases = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs")
+            };
+            return bases.Where(p => !string.IsNullOrWhiteSpace(p))
+                .Any(p => string.Equals(Path.TrimEndingDirectorySeparator(p), parent, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (ArgumentException) { return false; }
     }
 
     internal static void AddInstallRoot(List<string> roots, string path)
@@ -255,24 +276,9 @@ public sealed class ResidualCleanupService : IResidualCleanupService
     internal static bool IsRelatedName(string candidate, string installLeaf, string programName)
     {
         var candidateKey = NormalizeName(candidate);
-        if (candidateKey.Length < 4)
-        {
-            return false;
-        }
-
         var installKey = NormalizeName(installLeaf);
-        if (installKey.Length >= 4 &&
-            (candidateKey == installKey || candidateKey.Contains(installKey, StringComparison.OrdinalIgnoreCase) || installKey.Contains(candidateKey, StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        var words = programName.Split([' ', '-', '_', '.', '(', ')'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(NormalizeName)
-            .Where(word => word.Length >= 4)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        return words.Length > 0 && words.All(candidateKey.Contains);
+        var programKey = NormalizeName(programName);
+        return candidateKey.Length >= 4 && candidateKey == installKey && candidateKey == programKey;
     }
 
     private static readonly EnumerationOptions ResidualEnumerationOptions = new()
@@ -294,7 +300,7 @@ public sealed class ResidualCleanupService : IResidualCleanupService
         {
             var enumerable = new FileSystemEnumerable<ResidualFile>(
                 directory,
-                (ref FileSystemEntry entry) => new ResidualFile(entry.ToFullPath(), entry.Length, root),
+                (ref FileSystemEntry entry) => new ResidualFile(entry.ToFullPath(), entry.Length, root, entry.LastWriteTimeUtc.UtcDateTime),
                 ResidualEnumerationOptions)
             {
                 ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) == 0,
@@ -316,47 +322,6 @@ public sealed class ResidualCleanupService : IResidualCleanupService
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-    }
-
-    internal static void RemoveEmptyDirectories(IEnumerable<ResidualFile> files, CancellationToken cancellationToken = default)
-    {
-        var candidates = new HashSet<string>(CleanerPaths.PathComparer);
-        foreach (var file in files)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var rootPrefix = CleanerPaths.TrimTrailingSeparator(file.Root);
-            var current = Path.GetDirectoryName(file.Path);
-            while (!string.IsNullOrWhiteSpace(current))
-            {
-                var trimmed = CleanerPaths.TrimTrailingSeparator(current);
-                if (!trimmed.StartsWith(rootPrefix, CleanerPaths.PathComparison))
-                {
-                    break;
-                }
-
-                candidates.Add(trimmed);
-                if (string.Equals(trimmed, rootPrefix, CleanerPaths.PathComparison))
-                {
-                    break;
-                }
-
-                current = Path.GetDirectoryName(trimmed);
-            }
-        }
-
-        foreach (var directory in candidates.OrderByDescending(path => path.Length))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (!IsReparsePoint(directory) && Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any())
-                {
-                    Directory.Delete(directory, recursive: false);
-                }
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
     }
 
     private static string GetLeaf(string path)

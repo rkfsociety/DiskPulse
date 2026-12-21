@@ -29,7 +29,7 @@ public class ResidualCleanupServiceTests
 
     [Theory]
     [InlineData("Mesh Enabler", "Mesh Enabler", "Mesh Enabler", true)]
-    [InlineData("AutodeskMeshEnabler", "Mesh Enabler", "Autodesk Mesh Enabler", true)]
+    [InlineData("AutodeskMeshEnabler", "Mesh Enabler", "Autodesk Mesh Enabler", false)]
     [InlineData("OtherApplication", "Mesh Enabler", "Autodesk Mesh Enabler", false)]
     [InlineData("App", "App", "App", false)]
     public void IsRelatedName_RequiresSpecificProgramName(string candidate, string installLeaf, string programName, bool expected)
@@ -38,7 +38,7 @@ public class ResidualCleanupServiceTests
     }
 
     [Fact]
-    public void Delete_RemovesEmptyNestedDirectoriesBottomUp()
+    public void Delete_LeavesDirectoriesIntact()
     {
         var root = Directory.CreateTempSubdirectory("cleaner-residual-nested-");
         try
@@ -51,7 +51,7 @@ public class ResidualCleanupServiceTests
             var result = new ResidualCleanupService().Delete([new ResidualFile(filePath, 4, root.FullName)]);
 
             Assert.Equal(1, result.DeletedFiles);
-            Assert.False(Directory.Exists(root.FullName));
+            Assert.True(Directory.Exists(root.FullName));
         }
         finally
         {

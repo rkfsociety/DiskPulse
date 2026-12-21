@@ -59,11 +59,18 @@ internal static class WindowsSafeDeleteService
         public uint FileIndexLow;
     }
 
-    public static DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null)
+    public static DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null, FileSnapshot? snapshot = null)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return UnixSafeDeleteService.TryDeleteUnix(fullPath, root, maxLastWriteTimeUtc);
+            return UnixSafeDeleteService.TryDeleteUnix(fullPath, root, maxLastWriteTimeUtc, snapshot);
+        }
+
+        fullPath = Path.GetFullPath(fullPath);
+        root = Path.GetFullPath(root);
+        if (!fullPath.StartsWith(CleanerPaths.EnsureTrailingSeparator(root), StringComparison.OrdinalIgnoreCase))
+        {
+            return new DeleteAttemptResult(false, CleanupSkipReason.AccessDenied);
         }
 
         var handles = new List<SafeFileHandle>();
@@ -97,7 +104,7 @@ internal static class WindowsSafeDeleteService
             using var file = CreateFile(
                 fullPath,
                 Delete,
-                FileShare.Read | FileShare.Write,
+                FileShare.Read,
                 IntPtr.Zero,
                 OpenExisting,
                 FileFlagOpenReparsePoint,
@@ -112,6 +119,12 @@ internal static class WindowsSafeDeleteService
             {
                 return new DeleteAttemptResult(false, CleanupSkipReason.ReparsePoint);
             }
+
+            var writeTime = DateTime.FromFileTimeUtc(((long)fileInformation.LastWriteTimeHigh << 32) | fileInformation.LastWriteTimeLow);
+            var size = ((long)fileInformation.FileSizeHigh << 32) | fileInformation.FileSizeLow;
+            if (snapshot is not null && (size != snapshot.Bytes ||
+                (snapshot.LastWriteTimeUtc is { } expected && writeTime != expected)))
+                return new DeleteAttemptResult(false, CleanupSkipReason.Changed);
 
             if (maxLastWriteTimeUtc is { } threshold)
             {
@@ -146,15 +159,10 @@ internal static class WindowsSafeDeleteService
     {
         var directories = new Stack<string>();
         var current = Path.GetDirectoryName(fullPath);
-        var normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar);
+        // Lock every ancestor, including those above the allowed root.
         while (!string.IsNullOrEmpty(current))
         {
             directories.Push(current);
-            if (string.Equals(current.TrimEnd(Path.DirectorySeparatorChar), normalizedRoot, StringComparison.OrdinalIgnoreCase))
-            {
-                break;
-            }
-
             current = Path.GetDirectoryName(current);
         }
 
@@ -172,13 +180,13 @@ internal static class WindowsSafeDeleteService
 
 internal sealed class WindowsSafeDeleteServiceAdapter : ISafeDeleteService
 {
-    public DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null)
+    public DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null, FileSnapshot? snapshot = null)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return UnixSafeDeleteService.TryDeleteUnix(fullPath, root, maxLastWriteTimeUtc);
+            return UnixSafeDeleteService.TryDeleteUnix(fullPath, root, maxLastWriteTimeUtc, snapshot);
         }
 
-        return WindowsSafeDeleteService.TryDelete(fullPath, root, maxLastWriteTimeUtc);
+        return WindowsSafeDeleteService.TryDelete(fullPath, root, maxLastWriteTimeUtc, snapshot);
     }
 }

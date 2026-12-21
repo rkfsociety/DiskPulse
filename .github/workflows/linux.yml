@@ -38,6 +38,9 @@ jobs:
       - name: Test
         run: dotnet test DiskPulse.sln --configuration Release --no-build
 
+      - name: Test user installation with temporary files
+        run: bash scripts/test-install-linux.sh
+
       - name: Startup and helper smoke tests
         run: |
           chmod +x src/DiskPulse.App/bin/Release/net10.0/DiskPulse src/DiskPulse.Helper/bin/Release/net10.0/DiskPulse.Helper

@@ -404,7 +404,6 @@ public sealed class CleanerScanService
         var skipped = 0;
         long reclaimed = 0;
         var skipReasons = new Dictionary<CleanupSkipReason, int>();
-        var touchedDirectories = new HashSet<string>(CleanerPaths.PathComparer);
         DateTime? ageThresholdUtc = minimumAgeHours > 0 ? DateTime.UtcNow.AddHours(-minimumAgeHours) : null;
 
         void RecordSkip(CleanupSkipReason reason)
@@ -438,7 +437,8 @@ public sealed class CleanerScanService
                     continue;
                 }
 
-                var attempt = safeDeleteService.TryDelete(fullPath, deletionRoot, ageThresholdUtc);
+                var attempt = safeDeleteService.TryDelete(fullPath, deletionRoot, ageThresholdUtc,
+                    new FileSnapshot(file.Bytes, file.LastWriteTimeUtc));
                 if (!attempt.Succeeded)
                 {
                     var reason = attempt.Reason == CleanupSkipReason.Changed && ageThresholdUtc is not null
@@ -450,11 +450,7 @@ public sealed class CleanerScanService
 
                 deleted++;
                 reclaimed += file.Bytes;
-                var parentDir = Path.GetDirectoryName(fullPath);
-                if (!string.IsNullOrEmpty(parentDir))
-                {
-                    touchedDirectories.Add(parentDir);
-                }
+
             }
             catch (UnauthorizedAccessException)
             {
@@ -472,7 +468,7 @@ public sealed class CleanerScanService
             }
         }
 
-        RemoveEmptySubdirectories(touchedDirectories, fullRoots);
+        // Directory paths may have changed since scanning; do not remove directories.
         progress?.Report(new CleanupProgress(stage, deletedBefore + deleted, skippedBefore + skipped, reclaimedBefore + reclaimed));
         return new CleanupResult(deleted, skipped, reclaimed, skipReasons);
     }
@@ -519,46 +515,6 @@ public sealed class CleanerScanService
         CleanupSkipReason.Changed => "изменены после проверки",
         _ => "прочие"
     };
-
-    internal static void RemoveEmptySubdirectories(IEnumerable<string> directories, IReadOnlyList<string> fullRoots)
-    {
-        var candidates = new HashSet<string>(CleanerPaths.PathComparer);
-        foreach (var directory in directories)
-        {
-            var current = directory;
-            while (!string.IsNullOrEmpty(current))
-            {
-                var normalized = CleanerPaths.EnsureTrailingSeparator(current);
-                if (fullRoots.Any(root => string.Equals(normalized, root, CleanerPaths.PathComparison)) ||
-                    !fullRoots.Any(root => normalized.StartsWith(root, CleanerPaths.PathComparison)))
-                {
-                    break;
-                }
-
-                candidates.Add(current);
-                current = Path.GetDirectoryName(current);
-            }
-        }
-
-        foreach (var candidate in candidates.OrderByDescending(path => path.Length))
-        {
-            try
-            {
-                if (Directory.Exists(candidate) &&
-                    !File.GetAttributes(candidate).HasFlag(FileAttributes.ReparsePoint) &&
-                    !Directory.EnumerateFileSystemEntries(candidate).Any())
-                {
-                    Directory.Delete(candidate, recursive: false);
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-    }
 
     internal static bool IsSafePathForDeletion(string fullPath, IEnumerable<string> fullRoots)
     {

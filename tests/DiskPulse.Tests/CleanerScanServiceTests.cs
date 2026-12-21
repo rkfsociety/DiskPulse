@@ -258,7 +258,7 @@ public class CleanerScanServiceTests
     }
 
     [Fact]
-    public void DeleteFiles_RemovesEmptyNestedSubdirectoriesInsideAllowedRoot()
+    public void DeleteFiles_LeavesNestedDirectoriesIntact()
     {
         using var scope = new TempScope();
         var root = scope.CreateSubdirectory("allowed");
@@ -270,8 +270,8 @@ public class CleanerScanServiceTests
         var result = CleanerScanService.DeleteFiles([new ScanFile(filePath, 3)], [root], 0, CancellationToken.None);
 
         Assert.Equal(1, result.DeletedFiles);
-        Assert.False(Directory.Exists(nested));
-        Assert.False(Directory.Exists(Path.Combine(root, "level1")));
+        Assert.True(Directory.Exists(nested));
+        Assert.True(Directory.Exists(Path.Combine(root, "level1")));
         Assert.True(Directory.Exists(root));
     }
 

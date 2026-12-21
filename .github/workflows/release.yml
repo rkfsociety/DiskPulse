@@ -105,6 +105,10 @@ jobs:
               $checksum = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
               [System.IO.File]::WriteAllText("$artifact.sha256", $checksum, [System.Text.Encoding]::ASCII)
           }
+          $bundle = "publish/win-x64/DiskPulse-win-x64.zip"
+          Compress-Archive -LiteralPath "publish/win-x64/DiskPulse.exe", "publish/win-x64/DiskPulse.Helper.exe" -DestinationPath $bundle -Force
+          $checksum = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$bundle.sha256", $checksum, [System.Text.Encoding]::ASCII)
 
       - name: Upload Windows release files
         uses: actions/upload-artifact@v7
@@ -113,6 +117,8 @@ jobs:
           path: |
             publish/win-x64/DiskPulse.exe
             publish/win-x64/DiskPulse.exe.sha256
+            publish/win-x64/DiskPulse-win-x64.zip
+            publish/win-x64/DiskPulse-win-x64.zip.sha256
             publish/installer/DiskPulse-Setup.exe
             publish/installer/DiskPulse-Setup.exe.sha256
             publish/modules/diskpulse-module-${{ steps.version.outputs.version }}.manifest.json
@@ -276,6 +282,8 @@ jobs:
               const assetNames = [
                 'DiskPulse.exe',
                 'DiskPulse.exe.sha256',
+                'DiskPulse-win-x64.zip',
+                'DiskPulse-win-x64.zip.sha256',
                 'DiskPulse-Setup.exe',
                 'DiskPulse-Setup.exe.sha256',
                 `DiskPulse-${version}-linux-x64.tar.gz`,

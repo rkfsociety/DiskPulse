@@ -39,6 +39,7 @@ public class CrossPlatformServicesTests
     [Fact]
     public void UnixSafeDeleteService_TryDeleteUnix_EnforcesRootAndAge()
     {
+        if (!OperatingSystem.IsLinux()) return;
         var root = Directory.CreateTempSubdirectory("diskpulse-unix-del");
         var outside = Directory.CreateTempSubdirectory("diskpulse-unix-outside");
         try
@@ -189,7 +190,7 @@ public class CrossPlatformServicesTests
 
             Assert.NotEmpty(roots);
             Assert.Contains(roots, r => r.Contains("com.acme.MyApp", StringComparison.Ordinal));
-            Assert.Contains(roots, r => r.Contains(".config", StringComparison.Ordinal));
+            Assert.DoesNotContain(roots, r => r.Contains(".config", StringComparison.Ordinal));
         }
         finally
         {

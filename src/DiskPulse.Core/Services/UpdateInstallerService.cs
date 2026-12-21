@@ -44,6 +44,7 @@ public sealed class UpdateInstallerService
         OperatingSystem.IsWindows() &&
         !IsInstalled &&
         File.Exists(CurrentExecutablePath) &&
+        File.Exists(Path.Combine(Path.GetDirectoryName(CurrentExecutablePath)!, "DiskPulse.Helper.exe")) &&
         string.IsNullOrEmpty(Assembly.GetEntryAssembly()?.Location);
 
     public string InstallFailureMarkerPath => Path.Combine(DataRoot, "update-install-error.txt");
@@ -59,6 +60,8 @@ public sealed class UpdateInstallerService
         Directory.CreateDirectory(stagingDirectory);
         var stagedPath = Path.Combine(stagingDirectory, ExecutableFileName);
         File.Copy(CurrentExecutablePath, stagedPath);
+        File.Copy(Path.Combine(Path.GetDirectoryName(CurrentExecutablePath)!, "DiskPulse.Helper.exe"),
+            Path.Combine(stagingDirectory, "DiskPulse.Helper.exe"));
         return stagedPath;
     }
 
@@ -82,6 +85,11 @@ public sealed class UpdateInstallerService
             throw new InvalidOperationException("Файл установки находится вне временной папки обновлений DiskPulse.");
         }
 
+        var helperFile = Path.Combine(Path.GetDirectoryName(packagePath)!, "DiskPulse.Helper.exe");
+        if (Path.GetFileName(packagePath) != ExecutableFileName || !File.Exists(helperFile))
+            throw new InvalidDataException("В пакете отсутствует помощник DiskPulse.");
+        var appHash = PortableUpdatePackage.Hash(packagePath);
+        var helperHash = PortableUpdatePackage.Hash(helperFile);
         var localData = Path.GetFullPath(DataRoot);
         var helperDirectory = Path.Combine(localData, "installer", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(helperDirectory);
@@ -106,6 +114,8 @@ public sealed class UpdateInstallerService
             "-ProcessId", Environment.ProcessId.ToString(),
             "-PackagePath", packagePath,
             "-TargetPath", targetPath,
+            "-AppHash", appHash,
+            "-HelperHash", helperHash,
             "-ShortcutPath", GetStartMenuShortcutPath(),
             "-FallbackPath", CurrentExecutablePath,
             "-FailureMarkerPath", InstallFailureMarkerPath,
@@ -166,52 +176,49 @@ public sealed class UpdateInstallerService
 
     public void CleanupStaleUpdates()
     {
+        var root = Path.Combine(DataRoot, "updates");
         try
         {
-            var updatesRoot = Path.Combine(DataRoot, "updates");
-            if (!Directory.Exists(updatesRoot))
-            {
-                return;
-            }
-
-            var cutoff = DateTime.UtcNow.AddMinutes(-10);
-            foreach (var directory in Directory.GetDirectories(updatesRoot))
-            {
-                try
-                {
-                    if (Directory.GetCreationTimeUtc(directory) < cutoff)
-                    {
-                        Directory.Delete(directory, recursive: true);
-                    }
-                }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
+            if (!Directory.Exists(root) || HasReparseAncestor(root)) return;
+            foreach (var directory in Directory.EnumerateDirectories(root))
+                if (Directory.GetCreationTimeUtc(directory) < DateTime.UtcNow.AddMinutes(-10))
+                    RemoveStagingDirectory(directory, root);
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (IOException exception) { AppLogService.Write("Не удалось очистить файлы обновления", exception); }
+        catch (UnauthorizedAccessException exception) { AppLogService.Write("Нет доступа к файлам обновления", exception); }
     }
 
     public void DeleteStagedExecutable(string stagedExecutablePath)
     {
         try
         {
-            var stagingRoot = Path.GetFullPath(Path.Combine(DataRoot, "updates"));
-            var packagePath = Path.GetFullPath(stagedExecutablePath);
-            if (!packagePath.StartsWith(stagingRoot + Path.DirectorySeparatorChar, CleanerPaths.PathComparison))
-            {
-                return;
-            }
-
-            var directory = Path.GetDirectoryName(packagePath);
-            if (directory is not null && Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
+            var directory = Path.GetDirectoryName(Path.GetFullPath(stagedExecutablePath));
+            if (directory is not null) RemoveStagingDirectory(directory, Path.Combine(DataRoot, "updates"));
         }
-        catch (IOException exception) { AppLogService.Write("Не удалось удалить подготовленные файлы установки", exception); }
-        catch (UnauthorizedAccessException exception) { AppLogService.Write("Нет доступа для удаления подготовленных файлов установки", exception); }
-        catch (ArgumentException exception) { AppLogService.Write("Некорректный путь подготовленных файлов установки", exception); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        { AppLogService.Write("Не удалось удалить файлы обновления", exception); }
+    }
+
+    private static void RemoveStagingDirectory(string directory, string root)
+    {
+        var full = Path.GetFullPath(directory);
+        if (!Guid.TryParseExact(Path.GetFileName(full), "N", out _) ||
+            !string.Equals(Path.GetDirectoryName(full), Path.GetFullPath(root), CleanerPaths.PathComparison) ||
+            HasReparseAncestor(full)) return;
+
+        foreach (var name in new[] { "DiskPulse.exe", "DiskPulse.Helper.exe", "DiskPulse-win-x64.zip", "DiskPulse-Setup.exe" })
+        {
+            var path = Path.Combine(full, name);
+            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) File.Delete(path);
+        }
+        Directory.Delete(full, recursive: false);
+    }
+
+    private static bool HasReparseAncestor(string path)
+    {
+        for (string? current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+        return false;
     }
 
     public string? ConsumeInstallFailure()
@@ -247,7 +254,12 @@ public sealed class UpdateInstallerService
     {
         try
         {
-            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory) && !HasReparseAncestor(directory))
+            {
+                var script = Path.Combine(directory, "apply-update.ps1");
+                if (File.Exists(script)) File.Delete(script);
+                Directory.Delete(directory, recursive: false);
+            }
         }
         catch (IOException exception) { AppLogService.Write("Не удалось удалить временный скрипт установки", exception); }
         catch (UnauthorizedAccessException exception) { AppLogService.Write("Нет доступа для удаления временного скрипта установки", exception); }

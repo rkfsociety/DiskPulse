@@ -88,6 +88,7 @@ public sealed class DiskUsageService
 
                 var computed = categories
                     .AsParallel()
+                    .WithDegreeOfParallelism(Math.Min(Environment.ProcessorCount, 2))
                     .WithCancellation(cancellationToken)
                     .Select(category => (
                         category.Name,
@@ -198,6 +199,7 @@ public sealed class DiskUsageService
 
     internal static long GetDirectoryBytes(string path, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!Directory.Exists(path) || IsReparsePoint(path))
         {
             return 0;

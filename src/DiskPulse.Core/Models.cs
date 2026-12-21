@@ -122,7 +122,9 @@ public sealed record UninstallCommand(string FileName, string Arguments)
     public string Display => string.IsNullOrWhiteSpace(Arguments) ? FileName : $"{FileName} {Arguments}";
 }
 
-public sealed record ResidualFile(string Path, long Size, string Root);
+public sealed record ResidualFile(string Path, long Size, string Root, DateTime? LastWriteTimeUtc = null);
+
+internal sealed record FileSnapshot(long Bytes, DateTime? LastWriteTimeUtc);
 
 [SupportedOSPlatform("windows")]
 public sealed record ResidualRegistryEntry(RegistryHive Hive, RegistryView View, string KeyPath, string DisplayName);

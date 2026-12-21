@@ -53,7 +53,11 @@ public sealed class LinuxResidualCleanupService : IResidualCleanupService
 
         if (!string.IsNullOrWhiteSpace(program.InstallLocation) &&
             !string.IsNullOrWhiteSpace(home) &&
-            program.InstallLocation.StartsWith(home, StringComparison.Ordinal) &&
+            Path.IsPathFullyQualified(program.InstallLocation) &&
+            Path.GetFullPath(program.InstallLocation).StartsWith(CleanerPaths.EnsureTrailingSeparator(Path.GetFullPath(home)), StringComparison.Ordinal) &&
+            ResidualCleanupService.IsRelatedName(
+                Path.GetFileName(program.InstallLocation.TrimEnd('/')),
+                Path.GetFileName(program.InstallLocation.TrimEnd('/')), program.Name) &&
             Directory.Exists(program.InstallLocation))
         {
             ResidualCleanupService.AddInstallRoot(roots, program.InstallLocation);
@@ -62,6 +66,17 @@ public sealed class LinuxResidualCleanupService : IResidualCleanupService
         if (string.IsNullOrWhiteSpace(home))
         {
             return roots;
+        }
+
+        // Flatpak owns the exact application ID directory under ~/.var/app.
+        if (string.Equals(program.PackageManager, "flatpak", StringComparison.OrdinalIgnoreCase) &&
+            program.PackageId is { } id && id.Contains('.') &&
+            id.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') &&
+            !id.StartsWith('.') && !id.EndsWith('.'))
+        {
+            var flatpakRoot = Path.Combine(home, ".var", "app", id);
+            if (Directory.Exists(flatpakRoot) && (File.GetAttributes(flatpakRoot) & FileAttributes.ReparsePoint) == 0)
+                roots.Add(flatpakRoot);
         }
 
         var installLeaf = !string.IsNullOrWhiteSpace(program.PackageId)
@@ -78,12 +93,11 @@ public sealed class LinuxResidualCleanupService : IResidualCleanupService
             Path.Combine(home, ".local", "share"),
             Path.Combine(home, ".cache"),
             Path.Combine(home, ".local", "state"),
-            Path.Combine(home, ".var", "app")
         };
 
         foreach (var profileRoot in profileRoots.Distinct(CleanerPaths.PathComparer))
         {
-            if (Directory.Exists(profileRoot))
+            if (Directory.Exists(profileRoot) && (File.GetAttributes(profileRoot) & FileAttributes.ReparsePoint) == 0)
             {
                 ResidualCleanupService.FindRelatedDirectories(profileRoot, installLeaf, program.Name, roots);
             }

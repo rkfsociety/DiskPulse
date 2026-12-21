@@ -60,7 +60,9 @@ public sealed record CleanerRelease(
     UpdateAsset Executable,
     UpdateAsset Checksum,
     UpdateAsset? Installer = null,
-    UpdateAsset? InstallerChecksum = null);
+    UpdateAsset? InstallerChecksum = null,
+    UpdateAsset? Portable = null,
+    UpdateAsset? PortableChecksum = null);
 
 public sealed class UpdateException : Exception
 {
@@ -143,7 +145,9 @@ public sealed class UpdateService
             var checksum = FindAsset(assets, ChecksumAssetName, required: true)!;
             var installer = FindAsset(assets, InstallerAssetName, required: false);
             var installerChecksum = FindAsset(assets, InstallerChecksumAssetName, required: false);
-            return new CleanerRelease(version, tagName!, executable, checksum, installer, installerChecksum);
+            return new CleanerRelease(version, tagName!, executable, checksum, installer, installerChecksum,
+                FindAsset(assets, "DiskPulse-win-x64.zip", required: false),
+                FindAsset(assets, "DiskPulse-win-x64.zip.sha256", required: false));
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -176,6 +180,16 @@ public sealed class UpdateService
         IProgress<int>? downloadProgress = null,
         CancellationToken cancellationToken = default) =>
         DownloadAndVerifyAssetAsync(release.Executable, release.Checksum, ExecutableAssetName, downloadProgress, cancellationToken);
+
+    public async Task<string> DownloadAndVerifyPortableAsync(
+        CleanerRelease release, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
+    {
+        if (release.Portable is null || release.PortableChecksum is null)
+            throw new InvalidDataException("Релиз не содержит проверяемого portable-пакета с помощником.");
+        var archive = await DownloadAndVerifyAssetAsync(release.Portable, release.PortableChecksum,
+            "DiskPulse-win-x64.zip", progress, cancellationToken);
+        return PortableUpdatePackage.Extract(archive);
+    }
 
     public Task<string> DownloadAndVerifyInstallerAsync(
         CleanerRelease release,
@@ -230,7 +244,7 @@ public sealed class UpdateService
         }
         catch
         {
-            try { Directory.Delete(updateRoot, recursive: true); }
+            try { if (File.Exists(destinationPath)) File.Delete(destinationPath); Directory.Delete(updateRoot, recursive: false); }
             catch (IOException exception) { AppLogService.Write("Не удалось удалить временные файлы обновления", exception); }
             catch (UnauthorizedAccessException exception) { AppLogService.Write("Нет доступа к временным файлам обновления для удаления", exception); }
             throw;

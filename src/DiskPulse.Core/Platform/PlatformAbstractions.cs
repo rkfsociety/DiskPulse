@@ -17,7 +17,7 @@ public interface IRecycleBinService
 
 internal interface ISafeDeleteService
 {
-    DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null);
+    DeleteAttemptResult TryDelete(string fullPath, string root, DateTime? maxLastWriteTimeUtc = null, FileSnapshot? snapshot = null);
 }
 
 internal interface IScanRootsProvider

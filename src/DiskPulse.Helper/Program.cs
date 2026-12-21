@@ -63,12 +63,12 @@ internal static class HelperProgram
         var request = HelperProtocol.TryReadJson<HelperCleanupRequest>(inputPath);
         if (request is null)
         {
-            HelperProtocol.WriteJson(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: "Не удалось прочитать запрос очистки."));
+            HelperProtocol.WriteNewResponse(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: "Не удалось прочитать запрос очистки."));
             return 2;
         }
 
         var response = ExecuteCleanup(request, allowedCleanupRoots);
-        HelperProtocol.WriteJson(outputPath, response);
+        HelperProtocol.WriteNewResponse(outputPath, response);
         return response.Success ? 0 : 1;
     }
 
@@ -89,7 +89,6 @@ internal static class HelperProgram
         var skipped = 0;
         long reclaimed = 0;
         var skipReasons = new Dictionary<CleanupSkipReason, int>();
-        var touchedDirectories = new HashSet<string>(CleanerPaths.PathComparer);
 
         void RecordSkip(CleanupSkipReason reason)
         {
@@ -111,7 +110,7 @@ internal static class HelperProgram
                 continue;
             }
 
-            var attempt = safeDelete.TryDelete(fullPath, matchedRoot, thresholdUtc);
+            var attempt = safeDelete.TryDelete(fullPath, matchedRoot, thresholdUtc, new FileSnapshot(file.Bytes, file.LastWriteTimeUtc));
             if (!attempt.Succeeded)
             {
                 var reason = attempt.Reason == CleanupSkipReason.Changed && thresholdUtc is not null
@@ -123,14 +122,8 @@ internal static class HelperProgram
 
             deleted++;
             reclaimed += Math.Max(0, file.Bytes);
-            var parent = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(parent))
-            {
-                touchedDirectories.Add(parent);
-            }
         }
 
-        CleanerScanService.RemoveEmptySubdirectories(touchedDirectories, fullRoots);
 
         if (request.EmptyRecycleBin)
         {
@@ -174,12 +167,12 @@ internal static class HelperProgram
         var request = HelperProtocol.TryReadJson<HelperResidualCleanupRequest>(inputPath);
         if (request is null)
         {
-            HelperProtocol.WriteJson(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: "Не удалось прочитать запрос удаления остатков."));
+            HelperProtocol.WriteNewResponse(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: "Не удалось прочитать запрос удаления остатков."));
             return 2;
         }
 
         var response = ExecuteCleanupResiduals(request);
-        HelperProtocol.WriteJson(outputPath, response);
+        HelperProtocol.WriteNewResponse(outputPath, response);
         return response.Success ? 0 : 1;
     }
 
@@ -190,23 +183,22 @@ internal static class HelperProgram
         var skipped = 0;
         long reclaimed = 0;
         var skipReasons = new Dictionary<CleanupSkipReason, int>();
-        var validDeletedFiles = new List<ResidualFile>();
 
         foreach (var file in request.Files)
         {
-            if (!HelperSecurityValidator.TryValidateResidualFile(file.Path, file.Root, out var fullPath, out var fullRoot))
+            if (!IsUserProfileResidualRoot(file.Root) ||
+                !HelperSecurityValidator.TryValidateResidualFile(file.Path, file.Root, out var fullPath, out var fullRoot))
             {
                 skipped++;
                 skipReasons[CleanupSkipReason.AccessDenied] = skipReasons.GetValueOrDefault(CleanupSkipReason.AccessDenied) + 1;
                 continue;
             }
 
-            var attempt = safeDelete.TryDelete(fullPath, fullRoot);
+            var attempt = safeDelete.TryDelete(fullPath, fullRoot, snapshot: new FileSnapshot(file.Size, file.LastWriteTimeUtc));
             if (attempt.Succeeded)
             {
                 deleted++;
                 reclaimed += Math.Max(0, file.Size);
-                validDeletedFiles.Add(new ResidualFile(fullPath, file.Size, fullRoot));
             }
             else
             {
@@ -215,7 +207,6 @@ internal static class HelperProgram
             }
         }
 
-        ResidualCleanupService.RemoveEmptyDirectories(validDeletedFiles);
 
         return new HelperCleanupResponse(
             Success: true,
@@ -223,6 +214,21 @@ internal static class HelperProgram
             SkippedFiles: skipped,
             ReclaimedBytes: reclaimed,
             SkipReasons: HelperProtocol.ConvertSkipReasons(skipReasons));
+    }
+
+    private static bool IsUserProfileResidualRoot(string root)
+    {
+        // An elevated request cannot establish ownership of an arbitrary system directory.
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(root)) return false;
+        try
+        {
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)));
+            return new[] { Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData }
+                .Select(Environment.GetFolderPath)
+                .Where(path => !string.IsNullOrEmpty(path))
+                .Any(path => string.Equals(Path.TrimEndingDirectorySeparator(path), parent, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (ArgumentException) { return false; }
     }
 
     private static int HandleUninstallPackage(Dictionary<string, string> options)
@@ -282,7 +288,7 @@ internal static class HelperProgram
             using var process = Process.Start(psi);
             if (process is null)
             {
-                HelperProtocol.WriteJson(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: $"Не удалось запустить {command.FileName}."));
+                HelperProtocol.WriteNewResponse(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: $"Не удалось запустить {command.FileName}."));
                 return 1;
             }
 
@@ -292,12 +298,12 @@ internal static class HelperProgram
             var msg = ok
                 ? $"Пакет {normalizedPackage} удалён."
                 : $"Ошибка {command.FileName} (код {process.ExitCode}): {stderr.Trim()}";
-            HelperProtocol.WriteJson(outputPath, new HelperCleanupResponse(ok, ok ? 1 : 0, 0, 0, Message: msg));
+            HelperProtocol.WriteNewResponse(outputPath, new HelperCleanupResponse(ok, ok ? 1 : 0, 0, 0, Message: msg));
             return process.ExitCode;
         }
         catch (Exception ex) when (ex is Win32Exception or FileNotFoundException or InvalidOperationException)
         {
-            HelperProtocol.WriteJson(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: $"Не удалось выполнить удаление через {command.FileName}: {ex.Message}"));
+            HelperProtocol.WriteNewResponse(outputPath, new HelperCleanupResponse(false, 0, 0, 0, Message: $"Не удалось выполнить удаление через {command.FileName}: {ex.Message}"));
             return 1;
         }
     }

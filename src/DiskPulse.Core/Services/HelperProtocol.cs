@@ -40,6 +40,12 @@ public static class HelperProtocol
         File.WriteAllText(path, JsonSerializer.Serialize(payload, JsonOptions));
     }
 
+    internal static void WriteNewResponse<T>(string path, T payload)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        JsonSerializer.Serialize(stream, payload, JsonOptions);
+    }
+
     public static T? TryReadJson<T>(string path) where T : class
     {
         try

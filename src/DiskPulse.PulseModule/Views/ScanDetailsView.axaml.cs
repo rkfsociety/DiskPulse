@@ -19,6 +19,7 @@ public partial class ScanDetailsView : UserControl
     private List<DetailRow> _visibleRows = [];
     private string _sortColumn = "Size";
     private bool _sortDescending = true;
+    private CancellationTokenSource? _searchDelay;
 
     public ScanDetailsView()
     {
@@ -136,7 +137,26 @@ public partial class ScanDetailsView : UserControl
     private void SizeHeader_Click(object? sender, RoutedEventArgs e) => SortBy("Size");
     private void PathHeader_Click(object? sender, RoutedEventArgs e) => SortBy("Path");
 
-    private void SearchBox_TextChanged(object? sender, TextChangedEventArgs e) => RefreshView();
+    private async void SearchBox_TextChanged(object? sender, TextChangedEventArgs e)
+    {
+        _searchDelay?.Cancel();
+        _searchDelay?.Dispose();
+        var delay = _searchDelay = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(250, delay.Token);
+            RefreshView();
+        }
+        catch (OperationCanceledException) when (delay.IsCancellationRequested) { }
+        finally
+        {
+            if (ReferenceEquals(_searchDelay, delay))
+            {
+                _searchDelay = null;
+                delay.Dispose();
+            }
+        }
+    }
     private void CategoryFilterCombo_SelectionChanged(object? sender, SelectionChangedEventArgs e) => RefreshView();
 
     private void FilesList_SelectionChanged(object? sender, SelectionChangedEventArgs e)
