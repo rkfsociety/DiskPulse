@@ -17,4 +17,5 @@
     <InternalsVisibleTo Include="DiskPulse.Tests" />
   </ItemGroup>
 
+  <ItemGroup><EmbeddedResource Include="../../scripts/installed-update.ps1" LogicalName="Pulse.InstalledUpdate.ps1" /></ItemGroup>
 </Project>

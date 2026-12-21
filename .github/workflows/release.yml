@@ -83,6 +83,12 @@ jobs:
         shell: pwsh
         run: ./scripts/build-installer.ps1 -SkipPublish
 
+      - name: Test isolated Inno lifecycle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/test-inno-lifecycle.ps1 -Product DiskPulse -AppId B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37 -SetupPath publish/installer/DiskPulse-Setup.exe -Executable DiskPulse.exe
+
       - name: Package PCPulse module (win-x64)
         shell: pwsh
         run: ./scripts/package-module.ps1 -Runtime win-x64

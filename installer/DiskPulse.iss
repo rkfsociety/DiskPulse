@@ -48,6 +48,7 @@ WizardStyle=modern
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName},{#MyHelperExeName}
 RestartApplications=no
+UsePreviousAppDir=yes
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -78,32 +79,25 @@ begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';
 end;
 
-procedure CleanupProfileInstall(const AppSubDir, ExeName, ShortcutName: string);
+function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
-  LegacyDir: string;
-  LegacyExe: string;
-  LegacyShortcut: string;
+  RegisteredDir: string;
+  SameInstallation: Boolean;
 begin
-  LegacyDir := ExpandConstant('{localappdata}\Programs\') + AppSubDir;
-  LegacyExe := LegacyDir + '\' + ExeName;
-  LegacyShortcut := ExpandConstant('{userprograms}\') + ShortcutName;
-
-  if FileExists(LegacyExe) then
-  begin
-    DeleteFile(LegacyExe);
-    RemoveDir(LegacyDir);
-  end;
-
-  if FileExists(LegacyShortcut) then
-  begin
-    DeleteFile(LegacyShortcut);
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-  begin
-    CleanupProfileInstall('Cleaner', 'Cleaner.exe', 'Cleaner.lnk');
-  end;
+  Result := '';
+  if not FileExists(ExpandConstant('{app}\DiskPulse.exe')) then
+    Exit;
+  SameInstallation := RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37}_is1',
+    'Inno Setup: App Path', RegisteredDir);
+  if SameInstallation then
+    SameInstallation := CompareText(RemoveBackslashUnlessRoot(RegisteredDir),
+      RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0;
+  if SameInstallation or (ExpandConstant('{param:allowportable|0}') = '1') then
+    Exit;
+  if WizardSilent then
+    Result := 'Для перехода с Portable требуется явное согласие.'
+  else if MsgBox('В каталоге найдена автономная копия. Установить приложение в этот каталог?',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    Result := 'Установка отменена.';
 end;

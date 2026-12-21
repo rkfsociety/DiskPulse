@@ -159,6 +159,12 @@ public partial class SettingsView : UserControl
             var progress = new Progress<int>(percent => UpdateStatusText.Text = $"Загрузка обновления {release.Version}: {percent}%...");
             UpdateStatusText.Text = $"Загрузка обновления {release.Version}...";
 
+            if (PulseInstallation.InstalledUpdate.IsInstalled("B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37"))
+            {
+                PulseInstallation.InstalledUpdate.Start("DiskPulse", "B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37",
+                    "DiskPulse-Setup.exe", "DiskPulse.exe", new Version(release.Version.Major, release.Version.Minor, release.Version.Patch));
+                Environment.Exit(0);
+            }
             var downloadedExecutable = await _updateService.DownloadAndVerifyPortableAsync(release, progress);
             UpdateStatusText.Text = "Запускаем обновление DiskPulse...";
             _installerService.StartInstall(downloadedExecutable, expectedVersion: release.Version);
