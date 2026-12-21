@@ -128,14 +128,14 @@
       "diskpulse.helper": {
         "type": "Project",
         "dependencies": {
-          "DiskPulse.Core": "[0.1.2, )"
+          "DiskPulse.Core": "[0.1.3, )"
         }
       },
       "diskpulse.pulsemodule": {
         "type": "Project",
         "dependencies": {
           "Avalonia": "[12.2.1, )",
-          "DiskPulse.Core": "[0.1.2, )",
+          "DiskPulse.Core": "[0.1.3, )",
           "PCPulse.Contracts": "[1.0.0, )"
         }
       }
