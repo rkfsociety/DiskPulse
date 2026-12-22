@@ -2,10 +2,10 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <SolidColorBrush x:Key="WindowBackground" Color="#0B1118" />
     <SolidColorBrush x:Key="PanelBackground" Color="#101822" />
-    <SolidColorBrush x:Key="CardBackground" Color="#151F2C" />
-    <SolidColorBrush x:Key="InnerCardBackground" Color="#101822" />
-    <SolidColorBrush x:Key="InputBackground" Color="#1B2736" />
-    <SolidColorBrush x:Key="Line" Color="#253549" />
+    <SolidColorBrush x:Key="CardBackground" Color="#C8152533" />
+    <SolidColorBrush x:Key="InnerCardBackground" Color="#B50E1823" />
+    <SolidColorBrush x:Key="InputBackground" Color="#D51B2B3B" />
+    <SolidColorBrush x:Key="Line" Color="#3A354A5D" />
     <SolidColorBrush x:Key="Ink" Color="#F1F5F9" />
     <SolidColorBrush x:Key="Muted" Color="#94A3B8" />
     <SolidColorBrush x:Key="MutedHover" Color="#1D2436" />
@@ -18,8 +18,5 @@
     <SolidColorBrush x:Key="AccentBlue" Color="#5B8DEF" />
     <SolidColorBrush x:Key="Danger" Color="#EF4444" />
 
-    <LinearGradientBrush x:Key="PrimaryGradient" StartPoint="0%,0%" EndPoint="100%,100%">
-        <GradientStop Color="#38BDF8" Offset="0" />
-        <GradientStop Color="#0EA5E9" Offset="1" />
-    </LinearGradientBrush>
+    <SolidColorBrush x:Key="PrimaryGradient" Color="#38BDF8" />
 </ResourceDictionary>
