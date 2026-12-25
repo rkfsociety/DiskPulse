@@ -7,14 +7,12 @@ internal sealed class WindowsScanRootsProvider : IScanRootsProvider
     public IReadOnlyList<ScanRoot> BuildUserCleanupCategorizedRoots(IEnumerable<string> drives)
     {
         var roots = new List<ScanRoot>();
-        if (IsOnSelectedDrive(Path.GetTempPath(), drives))
-        {
-            roots.Add(new ScanRoot(Path.GetTempPath(), "Временные файлы и кэш пользователя"));
-            roots.AddRange(BuildUserDiagnosticAndCacheRoots());
-            roots.AddRange(BuildBrowserCacheRoots());
-        }
+        roots.Add(new ScanRoot(Path.GetTempPath(), "Временные файлы и кэш пользователя"));
+        roots.AddRange(BuildUserDiagnosticAndCacheRoots());
+        roots.AddRange(BuildBrowserCacheRoots());
 
-        return roots.DistinctBy(root => root.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        return roots.Where(root => IsOnSelectedDrive(root.Path, drives))
+            .DistinctBy(root => root.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     public IReadOnlyList<ScanRoot> BuildSystemCleanupCategorizedRoots(IEnumerable<string> drives)
@@ -38,7 +36,7 @@ internal sealed class WindowsScanRootsProvider : IScanRootsProvider
         };
 
         return candidates
-            .Where(root => Directory.Exists(root.Path))
+            .Where(root => IsOnSelectedDrive(root.Path, drives) && Directory.Exists(root.Path))
             .DistinctBy(root => root.Path, StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }

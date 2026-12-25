@@ -33,6 +33,33 @@ public class CleanerScanServiceTests
     }
 
     [Fact]
+    public void ScanDirectory_HonorsCancellationEvenWithoutFiles()
+    {
+        using var root = new TempScope();
+        var directory = root.CreateSubdirectory("empty");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            CleanerScanService.ScanDirectory(directory, "test", cts.Token));
+    }
+
+    [Fact]
+    public void DeleteFiles_ReportsProgressWhenAllFilesAreSkipped()
+    {
+        using var root = new TempScope();
+        var allowed = root.CreateSubdirectory("allowed");
+        var files = Enumerable.Range(0, 65)
+            .Select(i => new ScanFile(Path.Combine(allowed, $"missing-{i}.tmp"), 1));
+        var progress = new ProgressCollector<CleanupProgress>();
+
+        var result = CleanerScanService.DeleteFiles(files, [allowed], 0, default, progress);
+
+        Assert.Equal(65, result.SkippedFiles);
+        Assert.Equal(new[] { 32, 64, 65 }, progress.Values.Select(p => p.SkippedFiles));
+    }
+
+    [Fact]
     public void NormalizeDrives_DedupesAndReducesToRoots()
     {
         if (OperatingSystem.IsWindows())
@@ -230,6 +257,43 @@ public class CleanerScanServiceTests
         Assert.Equal(1, result.DeletedFiles);
         Assert.Equal(2, result.SkippedFiles);
         Assert.Equal(10, result.ReclaimedBytes);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_DoesNotEmptyRecycleBinThatChangedAfterScan()
+    {
+        var root = OperatingSystem.IsWindows() ? @"C:\" : "/";
+        var recycleBin = new FakeRecycleBinService(
+            new Dictionary<string, RecycleBinInfo>(CleanerPaths.PathComparer) { [root] = new(20, 2) },
+            new Dictionary<string, bool>(CleanerPaths.PathComparer) { [root] = true });
+        var service = new CleanerScanService(recycleBin);
+
+        var result = await service.DeleteAsync(
+            new ScanResult([], [], new RecycleBinInfo(10, 1), DateTimeOffset.UtcNow),
+            [root], false, false, true, 0);
+
+        Assert.Empty(recycleBin.EmptyCalls);
+        Assert.Equal(0, result.DeletedFiles);
+        Assert.Equal(0L, result.ReclaimedBytes);
+        Assert.Equal(2, result.SkippedFiles);
+        Assert.Equal(2, result.SkipReasons![CleanupSkipReason.Changed]);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_DoesNotInvokeEmptyForUnobservedRecycleBin()
+    {
+        var root = OperatingSystem.IsWindows() ? @"C:\" : "/";
+        var recycleBin = new FakeRecycleBinService(
+            new Dictionary<string, RecycleBinInfo>(CleanerPaths.PathComparer) { [root] = new(0, 0) },
+            new Dictionary<string, bool>(CleanerPaths.PathComparer) { [root] = true });
+        var service = new CleanerScanService(recycleBin);
+
+        var result = await service.DeleteAsync(
+            new ScanResult([], [], new RecycleBinInfo(0, 0), DateTimeOffset.UtcNow),
+            [root], false, false, true, 0);
+
+        Assert.Empty(recycleBin.EmptyCalls);
+        Assert.Equal(0, result.DeletedFiles);
     }
 
     [Fact]
@@ -432,6 +496,12 @@ public class CleanerScanServiceTests
 
         public IReadOnlyDictionary<string, RecycleBinInfo> GetInfoPerRoot(IEnumerable<string>? roots = null) => info;
 
-        public bool Empty(string? root) => root is not null && results.TryGetValue(root, out var succeeded) && succeeded;
+        public List<string?> EmptyCalls { get; } = [];
+
+        public bool Empty(string? root)
+        {
+            EmptyCalls.Add(root);
+            return root is not null && results.TryGetValue(root, out var succeeded) && succeeded;
+        }
     }
 }

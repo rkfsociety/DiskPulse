@@ -170,12 +170,33 @@ public sealed class CleanerScanService
 
             if (deleteRecycleBin)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var beforeEmpty = _recycleBinService.GetInfoPerRoot(drives);
+                var current = new RecycleBinInfo(beforeEmpty.Values.Sum(info => info.Bytes),
+                    (int)Math.Min(int.MaxValue, beforeEmpty.Values.Sum(info => (long)info.Items)));
+                // Очистка корзины выполняется целиком. Не удаляем объекты,
+                // которые не входили в подтверждённый оператором снимок.
+                if (HasRecycleBinChanged(result.RecycleBin, current))
+                {
+                    var changed = Math.Max(result.RecycleBin.Items, current.Items);
+                    skipped += changed;
+                    if (changed > 0)
+                        skipReasons[CleanupSkipReason.Changed] = skipReasons.GetValueOrDefault(CleanupSkipReason.Changed) + changed;
+                    progress?.Report(new CleanupProgress("Корзина изменилась после проверки", deleted, skipped, reclaimed));
+                    return new CleanupResult(deleted, skipped, reclaimed, skipReasons);
+                }
+                if (current.Items == 0)
+                    return new CleanupResult(deleted, skipped, reclaimed, skipReasons);
+
                 foreach (var root in drives)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var succeeded = _recycleBinService.Empty(root);
                     var info = beforeEmpty.TryGetValue(root, out var value) ? value : new RecycleBinInfo(0, 0);
+                    // Windows возвращает точные данные по каждому тому.
+                    // Linux провайдер группирует общую корзину на первом томе.
+                    if (OperatingSystem.IsWindows() && info.Items == 0)
+                        continue;
+                    var succeeded = _recycleBinService.Empty(root);
                     if (succeeded)
                     {
                         deleted += info.Items;
@@ -242,6 +263,7 @@ public sealed class CleanerScanService
         IScanRootsProvider rootsProvider,
         IReadOnlyList<string>? exclusions)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var rootList = roots as IReadOnlyList<ScanRoot> ?? roots.ToArray();
         if (rootList.Count == 0)
         {
@@ -305,6 +327,7 @@ public sealed class CleanerScanService
         IScanRootsProvider? rootsProvider = null,
         IReadOnlyList<string>? exclusions = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var files = new List<ScanFile>();
         if ((exclusions is { Count: > 0 } && ExclusionListService.IsExcluded(path, exclusions)) || !Directory.Exists(path))
         {
@@ -320,6 +343,9 @@ public sealed class CleanerScanService
 
             bool ShouldVisit(ref FileSystemEntry entry)
             {
+                // Проверяем отмену и на каталогах: в пустом дереве может не быть
+                // ни одного файла, а обход при этом занимает долгое время.
+                cancellationToken.ThrowIfCancellationRequested();
                 if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
                     return false;
 
@@ -354,6 +380,7 @@ public sealed class CleanerScanService
         {
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return files;
     }
 
@@ -425,7 +452,8 @@ public sealed class CleanerScanService
                     continue;
                 }
 
-                if (!scanRootsProvider.IsAllowedExtraUserFile(fullPath, deletionRoot))
+                if (!scanRootsProvider.IsAllowedExtraUserFile(fullPath, deletionRoot) ||
+                    !scanRootsProvider.ShouldIncludeScannedFile(CleanerPaths.TrimTrailingSeparator(deletionRoot), fullPath, Path.GetFileName(fullPath)))
                 {
                     RecordSkip(CleanupSkipReason.AccessDenied);
                     continue;
@@ -462,9 +490,11 @@ public sealed class CleanerScanService
                 RecordSkip(win32 is 32 or 33 ? CleanupSkipReason.FileInUse : CleanupSkipReason.Unknown);
             }
 
-            if ((deleted + skipped) % 32 == 0)
+            finally
             {
-                progress?.Report(new CleanupProgress(stage, deletedBefore + deleted, skippedBefore + skipped, reclaimedBefore + reclaimed));
+                // continue при пропуске файла не должен подавлять промежуточный прогресс.
+                if ((deleted + skipped) % 32 == 0)
+                    progress?.Report(new CleanupProgress(stage, deletedBefore + deleted, skippedBefore + skipped, reclaimedBefore + reclaimed));
             }
         }
 

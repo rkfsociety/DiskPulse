@@ -29,6 +29,7 @@ public sealed class DiskUsageService
 
     private DiskUsageSnapshot? ReadCached(IReadOnlyList<string> driveRoots, CancellationToken cancellationToken, bool forceRefresh)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var signature = TryBuildSignature(driveRoots);
         if (!forceRefresh && signature is not null && TryReadCache(signature, out var cached))
         {
@@ -162,6 +163,11 @@ public sealed class DiskUsageService
                 return false;
             }
 
+            // Повреждённые или неполные кэши должны приводить к повторному чтению,
+            // а не к NullReferenceException при обновлении диаграммы.
+            if (cache.Snapshot is null || cache.Snapshot.Segments is null)
+                return false;
+
             snapshot = cache.Snapshot;
             return true;
         }
@@ -213,8 +219,16 @@ public sealed class DiskUsageService
                 (ref FileSystemEntry entry) => entry.IsDirectory ? 0L : entry.Length,
                 FastEnumerationOptions)
             {
-                ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) == 0,
-                ShouldRecursePredicate = (ref FileSystemEntry entry) => (entry.Attributes & FileAttributes.ReparsePoint) == 0
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return !entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) == 0;
+                },
+                ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return (entry.Attributes & FileAttributes.ReparsePoint) == 0;
+                }
             };
 
             var count = 0;
