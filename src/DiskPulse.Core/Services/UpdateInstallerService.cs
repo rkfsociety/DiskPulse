@@ -110,11 +110,23 @@ public sealed class UpdateInstallerService
         if (exe is null || !string.Equals(Path.GetFileName(exe), ExecutableFileName, StringComparison.OrdinalIgnoreCase)) return false;
         var transaction = Path.Combine(Path.GetDirectoryName(exe)!, ".diskpulse-update");
         if (!Directory.Exists(transaction)) return false;
-        int index = Array.IndexOf(args, "--update-ack");
-        var token = Path.Combine(transaction, "token");
-        if (index >= 0 && index + 1 < args.Length && File.Exists(token) && File.ReadAllText(token) == args[index + 1]) return false;
+        if (HasValidStartupAck(args)) return false;
         new UpdateInstallerService().LaunchUpdate(exe, null, null, null, recover: true);
         return true;
+    }
+
+    internal static bool HasValidStartupAck(string[] args)
+    {
+        if (!OperatingSystem.IsWindows() || Environment.ProcessPath is not { } exe ||
+            !string.Equals(Path.GetFileName(exe), ExecutableFileName, StringComparison.OrdinalIgnoreCase))
+            return false;
+        int index = Array.IndexOf(args, "--update-ack");
+        if (index < 0 || index + 1 >= args.Length || !Guid.TryParseExact(args[index + 1], "N", out _))
+            return false;
+        var token = Path.Combine(Path.GetDirectoryName(exe)!, ".diskpulse-update", "token");
+        try { return File.Exists(token) && File.ReadAllText(token) == args[index + 1]; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     public static void ConfirmStartup(string[] args)

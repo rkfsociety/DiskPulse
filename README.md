@@ -12,6 +12,8 @@
 
 ## Возможности
 
+- Самостоятельный DiskPulse запускается в одном экземпляре на пользователя, в том числе между параллельными сеансами, независимо от каталога и версии portable/установленной копии. Второй запуск завершается без создания окна. Встроенный модуль PCPulse не занимает самостоятельную блокировку; остальные продукты Pulse работают независимо. После закрытия или аварийного завершения можно запустить DiskPulse снова.
+
 - **Очистка и кэши**:
   - Windows: пользовательский `%TEMP%`, кэши браузеров (Chrome, Edge, Firefox, Brave, Vivaldi, Opera, Яндекс Браузер), приложений (VS Code, Discord, Slack), `CrashDumps`, `Minidump`, `D3DSCache`, `INetCache`, `thumbcache_*.db`, системные временные каталоги/WER/`SoftwareDistribution\Download`, корзина и кэши разработки (`NuGet`, `npm`, `Yarn`, `pnpm`, `pip`).
   - Linux: пользовательские `~/.cache`, кэши браузеров/приложений, `FreeDesktop.org Trash`, `/tmp` и `/var/tmp` (с защитой системных сокетов `systemd-private-*`, `.X11-unix`, `pulse-*`, `dbus-*`, `ssh-*`, `snap-private-tmp` и др.), `/var/crash`, кэши `apt`/`pacman`/`dnf`, кэши разработки.

@@ -13,7 +13,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="DiskPulse.Helper" />
     <InternalsVisibleTo Include="DiskPulse.PulseModule" />
-    <InternalsVisibleTo Include="DiskPulse.App" />
+    <!-- Standalone App project publishes the assembly as DiskPulse, not DiskPulse.App. -->
+    <InternalsVisibleTo Include="DiskPulse" />
     <InternalsVisibleTo Include="DiskPulse.Tests" />
   </ItemGroup>
 

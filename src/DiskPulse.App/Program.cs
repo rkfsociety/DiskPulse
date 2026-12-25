@@ -10,14 +10,20 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
-        if (UpdateInstallerService.RecoverIfNeeded(args)) return 0;
-        if (args.Contains("--startup-smoke-test", StringComparer.OrdinalIgnoreCase))
-        {
-            return RunStartupSmokeTest();
-        }
-
         try
         {
+            // Захват до восстановления обновления, создания окна и подтверждения запуска.
+            // Проверенный запуск новым обновлятором может кратко подождать освобождения
+            // процесса, который только что завершал сеанс; остальные копии выходят сразу.
+            var updateAck = UpdateInstallerService.HasValidStartupAck(args);
+            var smokeTest = args.Contains("--startup-smoke-test", StringComparer.OrdinalIgnoreCase);
+            using var instance = StandaloneInstanceLease.TryAcquire(StandaloneInstanceLease.InstanceName,
+                updateAck ? TimeSpan.FromSeconds(5) : TimeSpan.Zero);
+            if (instance is null)
+                return updateAck || smokeTest ? 1 : 0;
+
+            if (UpdateInstallerService.RecoverIfNeeded(args)) return 0;
+            if (smokeTest) return RunStartupSmokeTest();
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)
