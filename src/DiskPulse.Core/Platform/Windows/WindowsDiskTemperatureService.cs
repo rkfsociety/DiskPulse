@@ -1,0 +1,307 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace Cleaner;
+
+public enum WindowsDiskTemperatureStatus
+{
+    Observed, Unsupported, InvalidVolume, MappingUnavailable, DeviceNotMapped,
+    IdentityUnavailable, SensorUnavailable, Changed
+}
+
+/// <summary>One OS-reported device sensor; index zero is not necessarily a composite sensor.</summary>
+public sealed record WindowsDiskTemperatureSensor(ushort Index, short? Celsius);
+
+/// <summary>On-demand observations, not a SMART verdict, wear percentage or lifetime estimate.</summary>
+public sealed record WindowsDiskTemperatureObservation(uint DiskNumber, WindowsDiskTemperatureStatus Status,
+    IReadOnlyList<WindowsDiskTemperatureSensor> Sensors, DateTimeOffset ObservedAtUtc);
+
+public sealed class WindowsDiskTemperatureService
+{
+    internal const int MaximumSensors = 64;
+    internal const int TemperaturePrefix = 24;
+    internal const int TemperatureRowSize = 16;
+    internal const int TemperatureVersion = TemperaturePrefix + TemperatureRowSize;
+
+    public Task<WindowsDiskTemperatureObservation> ReadAsync(string? volumeId, uint selectedDiskNumber,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10))
+                return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Unsupported);
+            if (!WindowsNativeTemperatureSource.SetThreadErrorMode(1, out uint oldMode))
+                return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.MappingUnavailable);
+            try { return ReadFromSource(volumeId, selectedDiskNumber, new WindowsNativeTemperatureSource(), cancellationToken); }
+            finally { WindowsNativeTemperatureSource.SetThreadErrorMode(oldMode, out _); }
+        }, cancellationToken);
+
+    internal static WindowsDiskTemperatureObservation ReadFromSource(string? volumeId, uint selectedDiskNumber,
+        IWindowsTemperatureSource source, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volumeId, out var canonical))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.InvalidVolume);
+        // Keep the original volume and selected disk handles alive throughout.
+        using var volume = source.OpenVolume(canonical);
+        token.ThrowIfCancellationRequested();
+        var originalExtents = volume?.ReadExtents();
+        if (originalExtents is null || originalExtents.Length == 0)
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.MappingUnavailable);
+        if (!originalExtents.Any(x => x.DiskNumber == selectedDiskNumber))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.DeviceNotMapped);
+
+        token.ThrowIfCancellationRequested();
+        using var disk = source.OpenDisk(selectedDiskNumber);
+        if (disk is null) return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.IdentityUnavailable);
+        // NVMe is a documented Windows temperature-query route. Do not guess
+        // physical identity for virtual, iSCSI, NVMe-oF or unknown buses.
+        var before = disk.ReadIdentity();
+        if (before is null || before.Value.DiskNumber != selectedDiskNumber ||
+            disk.ReadBus() != WindowsStorageBus.Nvme)
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.IdentityUnavailable);
+        token.ThrowIfCancellationRequested();
+        if (!SameExtents(originalExtents, volume!.ReadExtents()))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
+
+        token.ThrowIfCancellationRequested();
+        var sensors = disk.ReadTemperature();
+        var observed = DateTimeOffset.UtcNow;
+        token.ThrowIfCancellationRequested();
+        if (disk.ReadIdentity() != before || !SameExtents(originalExtents, volume.ReadExtents()))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
+
+        // A retained handle alone does not establish that the current name
+        // still identifies the same device. Check both aliases afresh.
+        token.ThrowIfCancellationRequested();
+        using var freshVolume = source.OpenVolume(canonical);
+        if (!SameExtents(originalExtents, freshVolume?.ReadExtents()))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
+        token.ThrowIfCancellationRequested();
+        using var freshDisk = source.OpenDisk(selectedDiskNumber);
+        if (freshDisk is null || freshDisk.ReadIdentity() != before ||
+            freshDisk.ReadBus() != WindowsStorageBus.Nvme ||
+            disk.ReadIdentity() != before || !SameExtents(originalExtents, freshVolume!.ReadExtents()))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
+        token.ThrowIfCancellationRequested();
+        return sensors is not null && sensors.Any(s => s.Celsius.HasValue)
+            ? new(selectedDiskNumber, WindowsDiskTemperatureStatus.Observed, sensors, observed)
+            : Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.SensorUnavailable);
+    }
+
+    private static bool SameExtents(WindowsTemperatureExtent[] a, WindowsTemperatureExtent[]? b) =>
+        b is not null && a.SequenceEqual(b);
+
+    private static WindowsDiskTemperatureObservation Unknown(uint number, WindowsDiskTemperatureStatus status) =>
+        new(number, status, [], DateTimeOffset.UtcNow);
+
+    internal static WindowsTemperatureExtent[]? ParseExtents(ReadOnlySpan<byte> data)
+    {
+        if (!WindowsVolumeDiskMappingService.TryReadDiskNumbers(data, out _)) return null;
+        int count = (int)BinaryPrimitives.ReadUInt32LittleEndian(data);
+        var extents = new WindowsTemperatureExtent[count];
+        for (int i = 0; i < count; i++)
+        {
+            var entry = data.Slice(WindowsVolumeDiskMappingService.ExtentArrayOffset +
+                i * WindowsVolumeDiskMappingService.ExtentSize, WindowsVolumeDiskMappingService.ExtentSize);
+            extents[i] = new(BinaryPrimitives.ReadUInt32LittleEndian(entry),
+                BinaryPrimitives.ReadInt64LittleEndian(entry[8..]), BinaryPrimitives.ReadInt64LittleEndian(entry[16..]));
+        }
+        // Keep full extent geometry, rather than only disk-number equality.
+        return extents.OrderBy(x => x.DiskNumber).ThenBy(x => x.Offset).ThenBy(x => x.Length).ToArray();
+    }
+
+    internal static IReadOnlyList<WindowsDiskTemperatureSensor>? ParseTemperature(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < TemperaturePrefix || data.Length > TemperaturePrefix + MaximumSensors * TemperatureRowSize)
+            return null;
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        uint size = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+        ushort count = BinaryPrimitives.ReadUInt16LittleEndian(data[12..]);
+        // Known SDK structure version only. Future layout changes must be
+        // validated before reading offsets. Refuse truncated/duplicate rows.
+        if (version != TemperatureVersion || size > (uint)data.Length ||
+            count is 0 or > MaximumSensors ||
+            size < TemperaturePrefix + count * TemperatureRowSize)
+            return null;
+        var seen = new HashSet<ushort>();
+        var sensors = new List<WindowsDiskTemperatureSensor>(count);
+        for (int i = 0; i < count; i++)
+        {
+            var row = data.Slice(TemperaturePrefix + i * TemperatureRowSize, TemperatureRowSize);
+            ushort index = BinaryPrimitives.ReadUInt16LittleEndian(row);
+            if (!seen.Add(index)) return null;
+            short value = BinaryPrimitives.ReadInt16LittleEndian(row[2..]);
+            // SDK sentinel 0x8000 means not reported. Keep zero valid.
+            short? celsius = value is > -274 and <= 300 ? value : null;
+            sensors.Add(new(index, celsius));
+        }
+        return sensors.OrderBy(x => x.Index).ToArray();
+    }
+
+    internal static WindowsTemperatureIdentity? ParseIdentity(ReadOnlySpan<byte> data, uint expectedNumber)
+    {
+        const int size = 40; // STORAGE_DEVICE_NUMBER_EX
+        if (data.Length != size ||
+            BinaryPrimitives.ReadUInt32LittleEndian(data) != size ||
+            BinaryPrimitives.ReadUInt32LittleEndian(data[4..]) != size)
+            return null;
+        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(data[8..]);
+        uint deviceType = BinaryPrimitives.ReadUInt32LittleEndian(data[12..]);
+        uint number = BinaryPrimitives.ReadUInt32LittleEndian(data[16..]);
+        uint partition = BinaryPrimitives.ReadUInt32LittleEndian(data[36..]);
+        // Refuse conflict/no-hardware-ID or unknown flags; allow PAGE_83 only.
+        if ((flags & ~4u) != 0 || deviceType != 7 || number == uint.MaxValue ||
+            number != expectedNumber || partition != 0)
+            return null;
+        Guid identity = new(data.Slice(20, 16));
+        return identity == Guid.Empty ? null : new WindowsTemperatureIdentity(number, identity);
+    }
+
+    internal static WindowsStorageBus? ParseBus(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < WindowsVolumeDiskMappingService.MinimumDescriptorSize) return null;
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(data), size = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+        if (version < WindowsVolumeDiskMappingService.MinimumDescriptorSize || version > size ||
+            size > (uint)data.Length || size > WindowsVolumeDiskMappingService.MaxDescriptorSize)
+            return null;
+        uint bus = BinaryPrimitives.ReadUInt32LittleEndian(data[28..]);
+        return bus is >= 1 and <= 20 ? (WindowsStorageBus)bus : null;
+    }
+}
+
+internal readonly record struct WindowsTemperatureExtent(uint DiskNumber, long Offset, long Length);
+
+internal readonly struct WindowsTemperatureIdentity(uint diskNumber, Guid opaqueId) : IEquatable<WindowsTemperatureIdentity>
+{
+    private readonly Guid _opaqueId = opaqueId;
+    internal uint DiskNumber { get; } = diskNumber;
+    public bool Equals(WindowsTemperatureIdentity other) => DiskNumber == other.DiskNumber && _opaqueId == other._opaqueId;
+    public override bool Equals(object? obj) => obj is WindowsTemperatureIdentity other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(DiskNumber, _opaqueId);
+    public static bool operator ==(WindowsTemperatureIdentity a, WindowsTemperatureIdentity b) => a.Equals(b);
+    public static bool operator !=(WindowsTemperatureIdentity a, WindowsTemperatureIdentity b) => !a.Equals(b);
+    public override string ToString() => "Local device identity (not displayed)";
+}
+
+internal interface IWindowsTemperatureSource
+{
+    IWindowsTemperatureVolume? OpenVolume(string canonicalVolumeId);
+    IWindowsTemperatureDisk? OpenDisk(uint selectedDiskNumber);
+}
+internal interface IWindowsTemperatureVolume : IDisposable
+{
+    WindowsTemperatureExtent[]? ReadExtents();
+}
+internal interface IWindowsTemperatureDisk : IDisposable
+{
+    WindowsTemperatureIdentity? ReadIdentity();
+    WindowsStorageBus? ReadBus();
+    IReadOnlyList<WindowsDiskTemperatureSensor>? ReadTemperature();
+}
+
+/// <summary>Native adapter with only four fixed FILE_ANY_ACCESS metadata query shapes.</summary>
+internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
+{
+    private const uint IoctlExtents = 0x00560000;
+    private const uint IoctlQueryProperty = 0x002D1400;
+    private const uint IoctlDeviceNumberEx = 0x002D1084;
+
+    public IWindowsTemperatureVolume? OpenVolume(string canonicalVolumeId)
+    {
+        if (!WindowsVolumeDiskMappingService.TryNormalizeVolumeId(canonicalVolumeId, out var canonical) ||
+            canonical != canonicalVolumeId || GetDriveTypeW(canonical) != 3 /* DRIVE_FIXED */)
+            return null;
+        var handle = Open(canonical[..^1]); // volume handle, metadata-only
+        if (!handle.IsInvalid) return new Volume(handle);
+        handle.Dispose();
+        return null;
+    }
+
+    public IWindowsTemperatureDisk? OpenDisk(uint selectedDiskNumber)
+    {
+        if (selectedDiskNumber == uint.MaxValue) return null;
+        var handle = Open(@"\\.\PhysicalDrive" + selectedDiskNumber.ToString(CultureInfo.InvariantCulture));
+        if (!handle.IsInvalid) return new Disk(handle, selectedDiskNumber);
+        handle.Dispose();
+        return null;
+    }
+
+    private static SafeFileHandle Open(string path) => CreateFileW(path, 0, 3 /* READ | WRITE sharing */,
+        IntPtr.Zero, 3 /* OPEN_EXISTING */, 0, IntPtr.Zero);
+
+    private sealed class Volume(SafeFileHandle handle) : IWindowsTemperatureVolume
+    {
+        public WindowsTemperatureExtent[]? ReadExtents()
+        {
+            byte[] data = new byte[WindowsVolumeDiskMappingService.ExtentArrayOffset +
+                WindowsVolumeDiskMappingService.MaxExtents * WindowsVolumeDiskMappingService.ExtentSize];
+            int length = Query(handle, IoctlExtents, null, data);
+            return length < 0 ? null : WindowsDiskTemperatureService.ParseExtents(data.AsSpan(0, length));
+        }
+        public void Dispose() => handle.Dispose();
+    }
+
+    private sealed class Disk(SafeFileHandle handle, uint number) : IWindowsTemperatureDisk
+    {
+        public WindowsTemperatureIdentity? ReadIdentity()
+        {
+            var data = new byte[40];
+            try
+            {
+                int length = Query(handle, IoctlDeviceNumberEx, null, data);
+                return length < 0 ? null : WindowsDiskTemperatureService.ParseIdentity(data.AsSpan(0, length), number);
+            }
+            finally { Array.Clear(data); }
+        }
+
+        public WindowsStorageBus? ReadBus()
+        {
+            var data = new byte[WindowsVolumeDiskMappingService.MaxDescriptorSize];
+            try
+            {
+                int length = Query(handle, IoctlQueryProperty, PropertyQuery(0), data);
+                return length < 0 ? null : WindowsDiskTemperatureService.ParseBus(data.AsSpan(0, length));
+            }
+            finally { Array.Clear(data); } // driver descriptor can contain private text
+        }
+
+        public IReadOnlyList<WindowsDiskTemperatureSensor>? ReadTemperature()
+        {
+            var data = new byte[WindowsDiskTemperatureService.TemperaturePrefix +
+                WindowsDiskTemperatureService.MaximumSensors * WindowsDiskTemperatureService.TemperatureRowSize];
+            int length = Query(handle, IoctlQueryProperty, PropertyQuery(52), data);
+            return length < 0 ? null : WindowsDiskTemperatureService.ParseTemperature(data.AsSpan(0, length));
+        }
+        public void Dispose() => handle.Dispose();
+    }
+
+    // Only callers' fixed StorageDeviceProperty=0 or
+    // StorageDeviceTemperatureProperty=52, PropertyStandardQuery=0.
+    private static byte[] PropertyQuery(uint property)
+    {
+        var query = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(query, property);
+        return query;
+    }
+
+    private static int Query(SafeFileHandle handle, uint ioctl, byte[]? input, byte[] data) =>
+        DeviceIoControl(handle, ioctl, input, (uint)(input?.Length ?? 0), data, (uint)data.Length,
+            out uint returned, IntPtr.Zero) && returned <= (uint)data.Length ? (int)returned : -1;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool SetThreadErrorMode(uint mode, out uint oldMode);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetDriveTypeW(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeviceIoControl(SafeFileHandle device, uint ioctl,
+        [In] byte[]? input, uint inputSize, [Out] byte[] output, uint outputSize,
+        out uint returned, IntPtr overlapped);
+}

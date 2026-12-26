@@ -13,6 +13,8 @@ public sealed class VolumeInventoryView : UserControl
     private readonly VolumeInventoryService _service = new();
     private readonly WindowsVolumeDiskMappingService _mapping = new();
     private readonly LinuxVolumeDiskMappingService _linuxMapping = new();
+    private readonly LinuxDiskTemperatureService _linuxTemperature = new();
+    private readonly WindowsDiskTemperatureService _windowsTemperature = new();
     private readonly VolumeCapacityHistoryService? _history;
     private readonly StackPanel _rows = new() { Spacing = 8 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
@@ -178,16 +180,18 @@ public sealed class VolumeInventoryView : UserControl
             var button = new Button { Content = L("Проверить накопители", "Inspect drives"), HorizontalAlignment = HorizontalAlignment.Left };
             button.Classes.Add("secondary-btn");
             var generation = _snapshotGeneration;
-            button.Click += async (_, _) => await LoadMappingAsync(volume, generation, button, detailText);
+            var temperaturePanel = new StackPanel { Spacing = 5 };
+            button.Click += async (_, _) => await LoadMappingAsync(volume, generation, button, detailText, temperaturePanel);
             row.Children.Add(button);
             row.Children.Add(detailText);
+            if (linuxLocal || windowsLocal) row.Children.Add(temperaturePanel);
         }
         if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out _))
             row.Children.Add(new VolumeCapacityHistoryView(volume, history));
         return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
     }
 
-    private async Task LoadMappingAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock detail)
+    private async Task LoadMappingAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock detail, StackPanel temperaturePanel)
     {
         if (!_attached || _activeRead is not null || generation != _snapshotGeneration) return;
         if (_activeMappingRead is not null)
@@ -198,6 +202,7 @@ public sealed class VolumeInventoryView : UserControl
         using var cts = new CancellationTokenSource();
         _activeMappingRead = cts;
         button.IsEnabled = false;
+        temperaturePanel.Children.Clear();
         detail.Text = L("Получение аппаратных сведений…", "Reading hardware metadata…");
         try
         {
@@ -223,6 +228,30 @@ public sealed class VolumeInventoryView : UserControl
                     detail.Text += Environment.NewLine + L("Часть привязки устройств не подтверждена.", "Some backing-device topology is not verified.");
                 detail.Text += Environment.NewLine + L("Показаны блочные устройства, видимые ядру; признак вращения не доказывает SSD/HDD.",
                     "Kernel-visible block devices; the rotational flag does not prove SSD/HDD media type.");
+                if (linux.Status == LinuxDiskMappingStatus.Mapped)
+                {
+                    var eligible = linux.Disks.Where(d => d.KernelSubsystem == "nvme" && d.Transport == "pcie").ToArray();
+                    if (eligible.Length > 0) temperaturePanel.Children.Add(new TextBlock
+                    {
+                        Text = L("Температура контроллера NVMe считывается только по кнопке; чтение может разбудить накопитель. Это не оценка здоровья.",
+                            "NVMe controller temperature is read only on request; reading may wake the drive. It is not a health score."),
+                        TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+                    });
+                    foreach (var disk in eligible)
+                    {
+                        var temp = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+                        var measure = new Button
+                        {
+                            HorizontalAlignment = HorizontalAlignment.Left,
+                            Content = L($"Температура · {disk.KernelName ?? disk.DeviceNumber.ToString()}",
+                                $"Temperature · {disk.KernelName ?? disk.DeviceNumber.ToString()}")
+                        };
+                        measure.Classes.Add("secondary-btn");
+                        measure.Click += async (_, _) => await LoadTemperatureAsync(volume, disk.DeviceNumber, generation, measure, temp);
+                        temperaturePanel.Children.Add(measure);
+                        temperaturePanel.Children.Add(temp);
+                    }
+                }
                 return;
             }
             string volumeId = volume.LogicalId;
@@ -252,6 +281,29 @@ public sealed class VolumeInventoryView : UserControl
                 detail.Text += Environment.NewLine + L("Часть сведений недоступна.", "Some metadata is unavailable.");
             detail.Text += Environment.NewLine + L("Устройства, видимые Windows; аппаратный контроллер может скрывать физические диски.",
                 "Devices visible to Windows; a hardware controller may hide physical drives.");
+            if (mapping.Status == WindowsDiskMappingStatus.Mapped && volume.Kind == VolumeInventoryKind.Fixed)
+            {
+                var eligible = mapping.Disks.Where(d => d.Bus == WindowsStorageBus.Nvme).ToArray();
+                if (eligible.Length > 0) temperaturePanel.Children.Add(new TextBlock
+                {
+                    Text = L("Датчики температуры NVMe считываются по запросу; накопитель может проснуться. Индекс датчика не означает суммарную температуру или здоровье.",
+                        "NVMe temperature sensors are read on request; the drive may wake. A sensor index is not an aggregate temperature or health score."),
+                    TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+                });
+                foreach (var disk in eligible)
+                {
+                    var temp = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+                    var measure = new Button
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Content = L($"Температура · диск {disk.DiskNumber}", $"Temperature · disk {disk.DiskNumber}")
+                    };
+                    measure.Classes.Add("secondary-btn");
+                    measure.Click += async (_, _) => await LoadWindowsTemperatureAsync(volume, disk.DiskNumber, generation, measure, temp);
+                    temperaturePanel.Children.Add(measure);
+                    temperaturePanel.Children.Add(temp);
+                }
+            }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception)
@@ -262,6 +314,90 @@ public sealed class VolumeInventoryView : UserControl
         finally
         {
             _activeMappingRead = null;
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                button.IsEnabled = true;
+        }
+    }
+
+    private async Task LoadTemperatureAsync(VolumeInventoryEntry volume, LinuxBlockDeviceNumber disk,
+        long generation, Button button, TextBlock resultText)
+    {
+        if (!_attached || _activeRead is not null || generation != _snapshotGeneration || !OperatingSystem.IsLinux()) return;
+        if (_activeMappingRead is not null)
+        {
+            resultText.Text = L("Другой запрос к накопителю ещё выполняется.", "Another storage query is still running.");
+            return;
+        }
+        using var cts = new CancellationTokenSource();
+        _activeMappingRead = cts;
+        button.IsEnabled = false;
+        resultText.Text = L("Чтение температуры…", "Reading temperature…");
+        try
+        {
+            // Отдельное явное действие пользователя. Не запускается при списке,
+            // обновлении томов или получении обычной аппаратной привязки.
+            var result = await _linuxTemperature.ReadAsync(volume.LogicalId, volume.MountPaths[0], disk, cts.Token);
+            if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+            resultText.Text = result.Status == LinuxDiskTemperatureStatus.Observed &&
+                result.ControllerTemperatureCelsius is decimal temperature
+                ? L($"Контроллер: {temperature:0.#} °C · {result.ObservedAtUtc.ToLocalTime():g}. Здоровье и износ: —",
+                    $"Controller: {temperature:0.#} °C · {result.ObservedAtUtc.ToLocalTime():g}. Health and wear: —")
+                : L("Температура не подтверждена. Здоровье и износ: —", "Temperature unavailable or unverified. Health and wear: —");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                resultText.Text = L("Температура недоступна.", "Temperature unavailable.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeMappingRead, cts)) _activeMappingRead = null;
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                button.IsEnabled = true;
+        }
+    }
+
+    private async Task LoadWindowsTemperatureAsync(VolumeInventoryEntry volume, uint disk,
+        long generation, Button button, TextBlock resultText)
+    {
+        if (!_attached || _activeRead is not null || generation != _snapshotGeneration || !OperatingSystem.IsWindows()) return;
+        if (_activeMappingRead is not null)
+        {
+            resultText.Text = L("Другой запрос к накопителю ещё выполняется.", "Another storage query is still running.");
+            return;
+        }
+        using var cts = new CancellationTokenSource();
+        _activeMappingRead = cts;
+        button.IsEnabled = false;
+        resultText.Text = L("Чтение температуры…", "Reading temperature…");
+        try
+        {
+            // Отдельный запрос; отсутствие источника не подменяем случайной температурой
+            // или нулём. Каждый индекс датчика отображается отдельно.
+            var result = await _windowsTemperature.ReadAsync(volume.LogicalId, disk, cts.Token);
+            if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+            if (result.Status != WindowsDiskTemperatureStatus.Observed)
+            {
+                resultText.Text = L("Датчики температуры не подтверждены. Здоровье и износ: —", "Temperature sensors unavailable or unverified. Health and wear: —");
+                return;
+            }
+            resultText.Text = string.Join(Environment.NewLine, result.Sensors.Select(sensor =>
+            {
+                string value = sensor.Celsius is short degrees ? $"{degrees} °C" : "—";
+                return L($"Датчик {sensor.Index}: {value}", $"Sensor {sensor.Index}: {value}");
+            })) + Environment.NewLine + L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}. Здоровье и износ: —",
+                $"Observed: {result.ObservedAtUtc.ToLocalTime():g}. Health and wear: —");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                resultText.Text = L("Температура недоступна.", "Temperature unavailable.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeMappingRead, cts)) _activeMappingRead = null;
             if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
                 button.IsEnabled = true;
         }

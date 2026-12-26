@@ -95,6 +95,39 @@ public sealed class RootViewOperationContractTests
     }
 
     [Fact]
+    public void LinuxTemperature_IsSeparateExplicitQueryWithoutHealthGuess()
+    {
+        string source = Source("VolumeInventoryView.cs");
+        Assert.Contains("measure.Click += async (_, _) => await LoadTemperatureAsync", source);
+        Assert.Contains("linux.Status == LinuxDiskMappingStatus.Mapped", source);
+        string mapping = Section(source, "private async Task LoadMappingAsync", "private async Task LoadTemperatureAsync");
+        Assert.DoesNotContain("_linuxTemperature.ReadAsync", mapping);
+        string temperature = Section(source, "private async Task LoadTemperatureAsync", "private async Task LoadWindowsTemperatureAsync");
+        Assert.Contains("_linuxTemperature.ReadAsync(volume.LogicalId, volume.MountPaths[0], disk, cts.Token)", temperature);
+        Assert.Contains("generation != _snapshotGeneration", temperature);
+        Assert.Contains("LinuxDiskTemperatureStatus.Observed", temperature);
+        Assert.Contains("Health and wear: —", temperature);
+        Assert.DoesNotContain("Process.Start(", temperature);
+    }
+
+    [Fact]
+    public void WindowsTemperature_RequiresSeparateMappedNvmeRequestAndShowsActualSensors()
+    {
+        string source = Source("VolumeInventoryView.cs");
+        Assert.Contains("mapping.Status == WindowsDiskMappingStatus.Mapped && volume.Kind == VolumeInventoryKind.Fixed", source);
+        Assert.Contains("measure.Click += async (_, _) => await LoadWindowsTemperatureAsync", source);
+        string mapping = Section(source, "private async Task LoadMappingAsync", "private async Task LoadTemperatureAsync");
+        Assert.DoesNotContain("_windowsTemperature.ReadAsync", mapping);
+        string temperature = Section(source, "private async Task LoadWindowsTemperatureAsync", "private static string Capacity");
+        Assert.Contains("_windowsTemperature.ReadAsync(volume.LogicalId, disk, cts.Token)", temperature);
+        Assert.Contains("generation != _snapshotGeneration", temperature);
+        Assert.Contains("WindowsDiskTemperatureStatus.Observed", temperature);
+        Assert.Contains("result.Sensors.Select", temperature);
+        Assert.Contains("Health and wear: —", temperature);
+        Assert.DoesNotContain("Process.Start(", temperature);
+    }
+
+    [Fact]
     public void SpaceAnalysis_HasDedicatedNavigationAndDisposesRetainedView()
     {
         var source = Source("DiskPulseRootView.axaml.cs");
