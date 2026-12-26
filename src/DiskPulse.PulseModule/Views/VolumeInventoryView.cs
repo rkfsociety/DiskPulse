@@ -12,6 +12,7 @@ public sealed class VolumeInventoryView : UserControl
 {
     private readonly VolumeInventoryService _service = new();
     private readonly WindowsVolumeDiskMappingService _mapping = new();
+    private readonly LinuxVolumeDiskMappingService _linuxMapping = new();
     private readonly StackPanel _rows = new() { Spacing = 8 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
     private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
@@ -31,8 +32,8 @@ public sealed class VolumeInventoryView : UserControl
         var title = new TextBlock { Text = L("Все обнаруженные тома", "Detected volumes"), FontSize = 18, FontWeight = FontWeight.SemiBold };
         var description = new TextBlock
         {
-            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс Windows можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
-                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; Windows drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
+            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс накопителя можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
+                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; Drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
             TextWrapping = TextWrapping.Wrap, Opacity = 0.8
         };
         var content = new StackPanel { Spacing = 8, Margin = new Thickness(20) };
@@ -146,21 +147,26 @@ public sealed class VolumeInventoryView : UserControl
                 Opacity = 0.7,
                 TextWrapping = TextWrapping.Wrap
             });
-        if (OperatingSystem.IsWindows() && (volume.Kind is VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)
-            && WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volume.LogicalId, out _))
+        bool windowsLocal = OperatingSystem.IsWindows() && (volume.Kind is VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)
+            && WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volume.LogicalId, out _);
+        bool linuxLocal = OperatingSystem.IsLinux() && volume.MountPaths.Count == 1 &&
+            !string.IsNullOrWhiteSpace(volume.Source) && !string.IsNullOrWhiteSpace(volume.FileSystem) &&
+            VolumeInventoryService.CanProbeLinuxMount(new VolumeInventoryService.LinuxMount(
+                volume.LogicalId, volume.MountPaths[0], volume.FileSystem, volume.Source));
+        if (windowsLocal || linuxLocal)
         {
             var detailText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
             var button = new Button { Content = L("Проверить накопители", "Inspect drives"), HorizontalAlignment = HorizontalAlignment.Left };
             button.Classes.Add("secondary-btn");
             var generation = _snapshotGeneration;
-            button.Click += async (_, _) => await LoadMappingAsync(volume.LogicalId, generation, button, detailText);
+            button.Click += async (_, _) => await LoadMappingAsync(volume, generation, button, detailText);
             row.Children.Add(button);
             row.Children.Add(detailText);
         }
         return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
     }
 
-    private async Task LoadMappingAsync(string volumeId, long generation, Button button, TextBlock detail)
+    private async Task LoadMappingAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock detail)
     {
         if (!_attached || _activeRead is not null || generation != _snapshotGeneration) return;
         if (_activeMappingRead is not null)
@@ -174,6 +180,31 @@ public sealed class VolumeInventoryView : UserControl
         detail.Text = L("Получение аппаратных сведений…", "Reading hardware metadata…");
         try
         {
+            if (OperatingSystem.IsLinux())
+            {
+                var linux = await _linuxMapping.ReadAsync(volume.LogicalId, volume.MountPaths[0], cts.Token);
+                if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+                if (linux.Disks.Count == 0)
+                {
+                    detail.Text = L("Привязка накопителей недоступна.", "Backing drive mapping is unavailable.");
+                    return;
+                }
+                detail.Text = string.Join(Environment.NewLine, linux.Disks.Select(d =>
+                {
+                    var rotational = d.Rotational switch
+                    {
+                        true => L("да", "yes"), false => L("нет", "no"), _ => "—"
+                    };
+                    return L($"Устройство {d.KernelName ?? d.DeviceNumber.ToString()}: {d.Model ?? "—"} · Транспорт: {d.Transport ?? "—"} · Подсистема: {d.KernelSubsystem ?? "—"} · Вращение по данным ядра: {rotational}",
+                        $"Device {d.KernelName ?? d.DeviceNumber.ToString()}: {d.Model ?? "—"} · Transport: {d.Transport ?? "—"} · Subsystem: {d.KernelSubsystem ?? "—"} · Kernel rotational flag: {rotational}");
+                }));
+                if (linux.Status == LinuxDiskMappingStatus.Partial)
+                    detail.Text += Environment.NewLine + L("Часть привязки устройств не подтверждена.", "Some backing-device topology is not verified.");
+                detail.Text += Environment.NewLine + L("Показаны блочные устройства, видимые ядру; признак вращения не доказывает SSD/HDD.",
+                    "Kernel-visible block devices; the rotational flag does not prove SSD/HDD media type.");
+                return;
+            }
+            string volumeId = volume.LogicalId;
             var mapping = await _mapping.ReadAsync(volumeId, cts.Token);
             if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
             if (mapping.Disks.Count == 0)

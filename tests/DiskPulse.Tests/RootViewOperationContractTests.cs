@@ -86,6 +86,8 @@ public sealed class RootViewOperationContractTests
         var source = Source("VolumeInventoryView.cs");
         Assert.Contains("button.Click += async", source);
         Assert.Contains("_mapping.ReadAsync(volumeId, cts.Token)", source);
+        Assert.Contains("_linuxMapping.ReadAsync(volume.LogicalId, volume.MountPaths[0], cts.Token)", source);
+        Assert.Contains("VolumeInventoryService.CanProbeLinuxMount", source);
         Assert.Contains("generation != _snapshotGeneration", source);
         Assert.Contains("_activeMappingRead?.Cancel()", source);
         Assert.DoesNotContain("DeleteAsync", source);
