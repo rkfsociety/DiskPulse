@@ -11,11 +11,14 @@ namespace DiskPulse.PulseModule.Views;
 public sealed class VolumeInventoryView : UserControl
 {
     private readonly VolumeInventoryService _service = new();
+    private readonly WindowsVolumeDiskMappingService _mapping = new();
     private readonly StackPanel _rows = new() { Spacing = 8 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
     private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private CancellationTokenSource? _activeRead;
+    private CancellationTokenSource? _activeMappingRead;
     private bool _attached;
+    private long _snapshotGeneration;
 
     private static bool Russian => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
     private static string L(string ru, string en) => Russian ? ru : en;
@@ -28,8 +31,8 @@ public sealed class VolumeInventoryView : UserControl
         var title = new TextBlock { Text = L("Все обнаруженные тома", "Detected volumes"), FontSize = 18, FontWeight = FontWeight.SemiBold };
         var description = new TextBlock
         {
-            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель накопителя, SMART и интерфейс пока недоступны. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
-                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; physical drive model, SMART and interface are not available yet. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
+            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс Windows можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
+                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; Windows drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
             TextWrapping = TextWrapping.Wrap, Opacity = 0.8
         };
         var content = new StackPanel { Spacing = 8, Margin = new Thickness(20) };
@@ -54,12 +57,15 @@ public sealed class VolumeInventoryView : UserControl
         {
             _attached = false;
             _activeRead?.Cancel();
+            _activeMappingRead?.Cancel();
         };
     }
 
     private async Task ReloadAsync()
     {
         if (!_attached || _activeRead is not null) return;
+        _activeMappingRead?.Cancel();
+        _snapshotGeneration++;
         using var cts = new CancellationTokenSource();
         _activeRead = cts;
         _refresh.IsEnabled = false;
@@ -97,7 +103,7 @@ public sealed class VolumeInventoryView : UserControl
         }
     }
 
-    private static Control Render(VolumeInventoryEntry volume)
+    private Control Render(VolumeInventoryEntry volume)
     {
         var roots = volume.MountPaths.Count > 0
             ? string.Join(" · ", volume.MountPaths)
@@ -140,7 +146,73 @@ public sealed class VolumeInventoryView : UserControl
                 Opacity = 0.7,
                 TextWrapping = TextWrapping.Wrap
             });
+        if (OperatingSystem.IsWindows() && (volume.Kind is VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)
+            && WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volume.LogicalId, out _))
+        {
+            var detailText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+            var button = new Button { Content = L("Проверить накопители", "Inspect drives"), HorizontalAlignment = HorizontalAlignment.Left };
+            button.Classes.Add("secondary-btn");
+            var generation = _snapshotGeneration;
+            button.Click += async (_, _) => await LoadMappingAsync(volume.LogicalId, generation, button, detailText);
+            row.Children.Add(button);
+            row.Children.Add(detailText);
+        }
         return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
+    }
+
+    private async Task LoadMappingAsync(string volumeId, long generation, Button button, TextBlock detail)
+    {
+        if (!_attached || _activeRead is not null || generation != _snapshotGeneration) return;
+        if (_activeMappingRead is not null)
+        {
+            detail.Text = L("Другой запрос к накопителю ещё выполняется.", "Another storage metadata query is still running.");
+            return;
+        }
+        using var cts = new CancellationTokenSource();
+        _activeMappingRead = cts;
+        button.IsEnabled = false;
+        detail.Text = L("Получение аппаратных сведений…", "Reading hardware metadata…");
+        try
+        {
+            var mapping = await _mapping.ReadAsync(volumeId, cts.Token);
+            if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+            if (mapping.Disks.Count == 0)
+            {
+                detail.Text = L("Сведения о накопителях недоступны.", "Drive metadata is unavailable.");
+                return;
+            }
+            var lines = mapping.Disks.Select(d =>
+            {
+                var model = string.Join(" ", new[] { d.Vendor, d.Model }.Where(value => !string.IsNullOrWhiteSpace(value)));
+                var bus = d.Bus switch
+                {
+                    WindowsStorageBus.Nvme => "NVMe", WindowsStorageBus.Sata => "SATA",
+                    WindowsStorageBus.Usb => "USB", WindowsStorageBus.Scsi => "SCSI",
+                    WindowsStorageBus.Ieee1394 => "IEEE 1394", WindowsStorageBus.Iscsi => "iSCSI",
+                    WindowsStorageBus.Raid => "RAID", WindowsStorageBus.Sas => "SAS",
+                    WindowsStorageBus.NvmeOf => "NVMe-oF", null => "—", _ => d.Bus?.ToString() ?? "—"
+                };
+                return L($"Диск {d.DiskNumber}: {(model.Length == 0 ? "—" : model)} · Интерфейс: {bus} · Тип носителя: —",
+                    $"Disk {d.DiskNumber}: {(model.Length == 0 ? "—" : model)} · Interface: {bus} · Media type: —");
+            });
+            detail.Text = string.Join(Environment.NewLine, lines);
+            if (mapping.Status == WindowsDiskMappingStatus.Partial)
+                detail.Text += Environment.NewLine + L("Часть сведений недоступна.", "Some metadata is unavailable.");
+            detail.Text += Environment.NewLine + L("Устройства, видимые Windows; аппаратный контроллер может скрывать физические диски.",
+                "Devices visible to Windows; a hardware controller may hide physical drives.");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                detail.Text = L("Сведения о накопителях недоступны.", "Drive metadata is unavailable.");
+        }
+        finally
+        {
+            _activeMappingRead = null;
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                button.IsEnabled = true;
+        }
     }
 
     private static string Capacity(long? bytes)

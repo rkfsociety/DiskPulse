@@ -81,6 +81,18 @@ public sealed class RootViewOperationContractTests
     }
 
     [Fact]
+    public void HardwareMetadata_IsExplicitAndDoesNotMutateCleanupState()
+    {
+        var source = Source("VolumeInventoryView.cs");
+        Assert.Contains("button.Click += async", source);
+        Assert.Contains("_mapping.ReadAsync(volumeId, cts.Token)", source);
+        Assert.Contains("generation != _snapshotGeneration", source);
+        Assert.Contains("_activeMappingRead?.Cancel()", source);
+        Assert.DoesNotContain("DeleteAsync", source);
+        Assert.DoesNotContain("_selectedDrives", source);
+    }
+
+    [Fact]
     public void HomeView_FillsAvailableWidthWithoutFixedMaximum()
     {
         var document = XDocument.Parse(Source("DiskPulseRootView.axaml"));
