@@ -97,13 +97,32 @@ public sealed class VolumeAnalysisViewContractTests
         return System.IO.File.ReadAllText(Path.Combine(directory!.FullName, "src", "DiskPulse.PulseModule", "Views", "VolumeAnalysisView.cs"));
     }
 
+    [Theory]
+    [InlineData(0, 250_000L, 64L)]
+    [InlineData(1, 1_000_000L, 128L)]
+    public void IndexPreset_UsesExplicitBoundedLimits(int selection, long records, long mib)
+    {
+        var limits = Assert.IsType<VolumeFileIndexLimits>(VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)selection));
+        Assert.Equal(records, limits.MaxRecords);
+        Assert.Equal(mib * 1024 * 1024, limits.MaxBytes);
+        Assert.Equal(4096, limits.MaxRelativePathBytes);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    public void IndexPreset_RejectsUnknownSelection(int selection)
+    {
+        Assert.Null(VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)selection));
+    }
+
     [Fact]
     public void PersistentIndex_RequiresSeparateConfirmedUserActionAndLocalHostPath()
     {
         string source = Source();
         Assert.Contains("Path.Combine(dataDirectory, \"file-index\")", source);
         Assert.Contains("OperatingSystem.IsWindows() && hostContext is not null", source);
-        Assert.Contains("consentToPersistRelativePaths: true", source);
+        Assert.Contains("consentToPersistRelativePaths: true, indexLimits: limits", source);
         Assert.Contains("ClearAsync(confirmed: true", source);
         Assert.Contains("_indexPanel?.IsBusy != true", source);
         Assert.Contains("_indexPanel?.DisposeResources()", source);
@@ -113,6 +132,10 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.NotNull(root);
         string panel = System.IO.File.ReadAllText(Path.Combine(root!.FullName, "src", "DiskPulse.PulseModule", "Views", "VolumeFileIndexPanel.cs"));
         Assert.Contains("_build.Click += (_, _) => _ = CreateSnapshotAsync()", panel);
+        Assert.Contains("_preset.SelectedIndex = 0", panel);
+        Assert.Contains("_preset.IsEnabled = CanSelect", panel);
+        Assert.Contains("VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not { } limits", panel);
+        Assert.Contains("_save(volume, mount, limits, cts.Token)", panel);
         Assert.Contains("_find.Click += (_, _) => _ = SearchAsync(0", panel);
         Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
         Assert.Contains("if (!yes || !CanPublish(cts)) return;", panel);

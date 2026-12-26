@@ -93,12 +93,12 @@ public sealed class VolumeAnalysisView : UserControl
             string dataDirectory = hostContext.ModuleDataDirectory;
             string indexDirectory = Path.Combine(dataDirectory, "file-index");
             _indexPanel = new VolumeFileIndexPanel(hostContext.Dialogs,
-                (volume, mount, ct) => Task.Run(async () =>
+                (volume, mount, limits, ct) => Task.Run(async () =>
                 {
                     if (ct.IsCancellationRequested) return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Cancelled);
                     if (!VolumeFileIndexService.TryPrepareDedicatedDirectory(dataDirectory, out var index) || index is null)
                         return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Unavailable);
-                    return await index.BuildFromVolumeAsync(volume, mount, consentToPersistRelativePaths: true, cancellationToken: ct);
+                    return await index.BuildFromVolumeAsync(volume, mount, consentToPersistRelativePaths: true, indexLimits: limits, cancellationToken: ct);
                 }, ct),
                 (volume, mount, query, offset, pageSize, ct) => Task.Run(async () =>
                 {

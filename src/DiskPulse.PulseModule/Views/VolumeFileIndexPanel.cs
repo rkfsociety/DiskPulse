@@ -18,12 +18,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
 {
     private const int PageSize = 100;
     private readonly IPulseDialogService _dialogs;
-    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
+    private readonly Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
     private readonly Button _browseRoot = new(), _up = new();
+    private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
     private readonly TextBlock _status = Note(""), _range = Note(""), _folderText = Note("");
     private readonly StackPanel _folderNavigation = new() { Spacing = 3, IsVisible = false };
@@ -48,7 +49,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private static string L(string ru, string en) => Russian ? ru : en;
 
     public VolumeFileIndexPanel(IPulseDialogService dialogs,
-        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
+        Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
         Func<CancellationToken, Task<string>> clear)
@@ -58,6 +59,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _search = search;
         _browse = browse;
         _clear = clear;
+        _preset.ItemsSource = new[]
+        {
+            L("Стандартный · 250 тыс. записей / 64 МиБ", "Standard · 250,000 records / 64 MiB"),
+            L("Расширенный · 1 млн записей / 128 МиБ", "Extended · 1,000,000 records / 128 MiB")
+        };
+        _preset.SelectedIndex = 0;
+        Avalonia.Automation.AutomationProperties.SetName(_preset, L("Предел размера файлового снимка", "File snapshot size limit"));
         _build.Content = L("Создать / обновить снимок", "Create / refresh snapshot");
         _find.Content = L("Найти в снимке", "Search snapshot");
         _browseRoot.Content = L("Папки снимка", "Browse snapshot");
@@ -88,8 +96,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
         pages.Children.Add(_next);
         var content = new StackPanel { Spacing = 7, Margin = new Thickness(8) };
         content.Children.Add(Note(L(
-            "Снимок хранит только имена, относительные пути и логические размеры локально на этом ПК. Один сохранённый том, до 250 тыс. записей и 64 МиБ. Без автообновления. Обычный анализ ничего не сохраняет.",
-            "The snapshot stores only names, relative paths and logical lengths locally on this PC. One retained volume, up to 250,000 records and 64 MiB. No automatic updates. Normal analysis does not save it.")));
+            "Снимок хранит только имена, относительные пути и логические размеры локально на этом ПК. Один сохранённый том. Без автообновления. Обычный анализ ничего не сохраняет.",
+            "The snapshot stores only names, relative paths and logical lengths locally on this PC. One retained volume. No automatic updates. Normal analysis does not save it.")));
+        content.Children.Add(Note(L("Предел нового снимка", "New snapshot limit")));
+        content.Children.Add(_preset);
+        content.Children.Add(Note(L(
+            "Оба режима: до 10 минут обхода, глубина 64; системный вызов может задержать завершение. При замене временный и предыдущий снимки занимают место одновременно (до 256 МиБ).",
+            "Both modes: up to 10 minutes of traversal, depth 64; an OS call may delay completion. During replacement, the temporary and previous snapshots coexist (up to 256 MiB).")));
         content.Children.Add(actions);
         content.Children.Add(_progress);
         content.Children.Add(_status);
@@ -120,6 +133,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _previous.Click += (_, _) => _ = MovePageAsync(Math.Max(0, _offset - PageSize));
         _next.Click += (_, _) => _ = MovePageAsync(_offset + PageSize);
         _cancel.Click += (_, _) => { _active?.Cancel(); UpdateControls(); };
+        _preset.SelectionChanged += (_, _) => UpdateControls();
         _query.TextChanged += (_, _) => UpdateControls();
         _query.KeyDown += (_, e) =>
         {
@@ -163,7 +177,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
 
     private void UpdateControls()
     {
-        _build.IsEnabled = CanSelect;
+        _preset.IsEnabled = CanSelect;
+        _build.IsEnabled = CanSelect && VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not null;
         _find.IsEnabled = CanSelect;
         _browseRoot.IsEnabled = CanSelect;
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
@@ -217,18 +232,20 @@ internal sealed class VolumeFileIndexPanel : UserControl
 
     private async Task CreateSnapshotAsync()
     {
-        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount ||
+            VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not { } limits) return;
+        // Фиксируем пределы до диалога, чтобы исполнение соответствовало подтверждению.
         var cts = Begin();
         try
         {
             bool yes = await _dialogs.ConfirmAsync(L("Сохранить локальный снимок", "Save local snapshot"),
-                L("Имена и относительные пути выбранного тома будут записаны локально. Новый готовый снимок заменит предыдущий, даже если он от другого тома. Файлы пользователя не удаляются. Продолжить?",
-                  "Names and relative paths from the selected volume will be saved locally. A new finished snapshot replaces the previous one, even for another volume. User files are not deleted. Continue?"),
+                L($"Предел нового снимка: {limits.MaxRecords:N0} записей, {limits.MaxBytes / (1024 * 1024):N0} МиБ. Имена и относительные пути выбранного тома будут записаны локально. Новый готовый снимок заменит предыдущий, даже если он от другого тома. Файлы пользователя не удаляются. Продолжить?",
+                  $"New snapshot limit: {limits.MaxRecords:N0} records, {limits.MaxBytes / (1024 * 1024):N0} MiB. Names and relative paths from the selected volume will be saved locally. A new finished snapshot replaces the previous one, even for another volume. User files are not deleted. Continue?"),
                 L("Создать снимок", "Create snapshot"), L("Отмена", "Cancel"), false, cts.Token);
             if (!yes || !CanPublish(cts)) return;
             ResetResults();
             _status.Text = L("Идёт ограниченный обход и запись снимка…", "Scanning within limits and writing the snapshot…");
-            var result = await _save(volume, mount, cts.Token);
+            var result = await _save(volume, mount, limits, cts.Token);
             if (!CanPublish(cts)) return;
             _status.Text = result.Snapshot is { } snapshot ?
                 StatusText(result.Status) + " · " + Describe(snapshot) : StatusText(result.Status);

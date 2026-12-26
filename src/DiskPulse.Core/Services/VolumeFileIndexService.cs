@@ -6,7 +6,19 @@ using System.Text;
 namespace Cleaner;
 
 public sealed record VolumeFileIndexLimits(
-    long MaxRecords = 250_000, long MaxBytes = 64L * 1024 * 1024, int MaxRelativePathBytes = 4096);
+    long MaxRecords = 250_000, long MaxBytes = 64L * 1024 * 1024, int MaxRelativePathBytes = 4096)
+{
+    /// <summary>Предустановленные пределы явно выбранного снимка; неизвестный режим отклоняется.</summary>
+    public static VolumeFileIndexLimits? ForPreset(VolumeFileIndexPreset preset) => preset switch
+    {
+        VolumeFileIndexPreset.Standard => new VolumeFileIndexLimits(),
+        VolumeFileIndexPreset.Extended => new(
+            MaxRecords: VolumeFileIndexService.HardMaxRecords, MaxBytes: VolumeFileIndexService.HardMaxBytes),
+        _ => null
+    };
+}
+
+public enum VolumeFileIndexPreset { Standard = 0, Extended = 1 }
 
 public enum VolumeFileIndexStatus
 {
