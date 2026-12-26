@@ -72,6 +72,17 @@
         <Setter Property="BorderThickness" Value="1" />
     </Style>
 
+    <!-- Embedded tabs mirror the actual active standalone navigation item. -->
+    <Style Selector="Button.embedded-nav-btn.active">
+        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="BorderBrush" Value="#38BDF8" />
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Button.embedded-nav-btn.active /template/ ContentPresenter">
+        <Setter Property="Background" Value="#16324A" />
+    </Style>
+
     <Style Selector="Button.nav-btn">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{StaticResource Muted}" />

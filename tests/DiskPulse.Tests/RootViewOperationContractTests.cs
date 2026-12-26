@@ -107,6 +107,15 @@ public sealed class RootViewOperationContractTests
     }
 
     [Fact]
+    public void EmbeddedTabs_ShowActualActiveNavigationItem()
+    {
+        var source = Source("DiskPulseRootView.axaml.cs");
+        Assert.Contains("_embeddedNavButtons.Add(original, button);", source);
+        Assert.Contains("button.Classes.Set(\"active\", ReferenceEquals(original, HomeNavButton));", source);
+        Assert.Contains("embedded.Classes.Set(\"active\", selected);", source);
+    }
+
+    [Fact]
     public void HomeView_FillsAvailableWidthWithoutFixedMaximum()
     {
         var document = XDocument.Parse(Source("DiskPulseRootView.axaml"));

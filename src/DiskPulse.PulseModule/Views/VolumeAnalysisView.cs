@@ -348,22 +348,75 @@ public sealed class VolumeAnalysisView : UserControl
             chart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
         _results.Children.Add(Card(chart));
 
+        var treemap = new FolderTreemapView(result);
+        _results.Children.Add(Card(treemap));
         var files = new StackPanel { Spacing = 6 };
-        files.Children.Add(Heading(L("Крупнейшие файлы · до 100", "Largest files · up to 100"), 15));
-        foreach (var item in result.LargestFiles)
-            files.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
-        if (result.LargestFiles.Count == 0)
-            files.Children.Add(Note(L("Нет подтверждённых логических размеров.", "No confirmed logical lengths.")));
         var folders = new StackPanel { Spacing = 6 };
+        var folderButtons = new Dictionary<string, Button>(StringComparer.Ordinal);
+        string? selectedFolder = null;
+        var clearFilter = new Button { Content = L("Сбросить выбор папки", "Clear folder selection"),
+            HorizontalAlignment = HorizontalAlignment.Left, IsEnabled = false };
+        clearFilter.Classes.Add("secondary-btn");
         folders.Children.Add(Heading(L("Папки в корне · до 100", "Top-level folders · up to 100"), 15));
         folders.Children.Add(Note(L("Только наблюдавшиеся потомки, не гарантированный полный размер.", "Observed descendants only, not a guaranteed complete size.")));
+        folders.Children.Add(clearFilter);
+
+        void ApplyFolder(string? path)
+        {
+            selectedFolder = path;
+            bool represented = treemap.SetSelection(path, notify: false);
+            if (!represented) treemap.SetSelection(null, notify: false);
+            foreach (var (folder, button) in folderButtons)
+                button.Classes.Set("active", string.Equals(folder, path, StringComparison.Ordinal));
+            clearFilter.IsEnabled = path is not null;
+            files.Children.Clear();
+            files.Children.Add(Heading(path is null ? L("Крупнейшие файлы · до 100", "Largest files · up to 100")
+                : L($"Из общего топ-100: {path}", $"From overall top 100: {path}"), 15));
+            if (path is not null)
+            {
+                files.Children.Add(Note(L("Фильтр по верхней папке среди уже сохранённых 100 крупнейших файлов; это не полный список папки.",
+                    "Filter of the retained 100 largest files, not a complete folder listing.")));
+                if (!represented) files.Children.Add(Note(L("Выбранная папка не входит в ограниченную карту.", "The selected folder is outside the bounded map.")));
+            }
+            var matches = result.LargestFiles.Where(item => path is null || IsFileInTopFolder(item.RelativePath, path)).ToArray();
+            foreach (var item in matches)
+                files.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
+            if (matches.Length == 0)
+                files.Children.Add(Note(path is null ? L("Нет подтверждённых логических размеров.", "No confirmed logical lengths.")
+                    : L("В общем топ-100 нет файлов этой папки.", "No files from this folder in the overall top 100.")));
+        }
+
         foreach (var item in result.LargestDirectChildFolders)
-            folders.Children.Add(PathRow(item.RelativePath,
-                $"{Capacity(item.LogicalBytesByName, item.LogicalSizeOverflow)} · " +
-                L($"файлов: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}", $"files: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}")));
+        {
+            var button = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(3),
+                Content = PathRow(item.RelativePath, $"{Capacity(item.LogicalBytesByName, item.LogicalSizeOverflow)} · " +
+                    L($"файлов: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}", $"files: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}"))
+            };
+            button.Classes.Add("secondary-btn");
+            button.Classes.Add("embedded-nav-btn");
+            var folderPath = item.RelativePath;
+            button.Click += (_, _) => ApplyFolder(string.Equals(selectedFolder, folderPath, StringComparison.Ordinal) ? null : folderPath);
+            if (folderButtons.TryAdd(folderPath, button)) folders.Children.Add(button);
+        }
         if (result.LargestDirectChildFolders.Count == 0)
             folders.Children.Add(Note(L("Нет папок с известными размерами файлов.", "No folders with known file lengths.")));
+        clearFilter.Click += (_, _) => ApplyFolder(null);
+        treemap.SelectionChanged += ApplyFolder;
+        ApplyFolder(null);
         _results.Children.Add(ResponsivePair(Card(files), Card(folders)));
+    }
+
+    /// <summary>Exact first component of a local relative path; never prefix matching.</summary>
+    public static bool IsFileInTopFolder(string relativePath, string folder)
+    {
+        var relative = relativePath.AsSpan();
+        int separator = relative.IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return separator > 0 && relative[..separator].Equals(folder.AsSpan(),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
 
     private static Control ResponsivePair(Control left, Control right)

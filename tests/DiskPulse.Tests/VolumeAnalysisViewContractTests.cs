@@ -41,6 +41,20 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Availability = VolumeInventoryAvailability.Unknown }, "/", windows: false));
     }
 
+    [Fact]
+    public void TopFolderFilter_MatchesExactComponentNotPrefix()
+    {
+        char separator = Path.DirectorySeparatorChar;
+        Assert.True(VolumeAnalysisView.IsFileInTopFolder($"data{separator}one.txt", "data"));
+        Assert.True(VolumeAnalysisView.IsFileInTopFolder($"data{separator}sub{separator}two.txt", "data"));
+        Assert.False(VolumeAnalysisView.IsFileInTopFolder($"database{separator}one.txt", "data"));
+        Assert.False(VolumeAnalysisView.IsFileInTopFolder("data", "data"));
+        var source = Source();
+        Assert.Contains("treemap.SelectionChanged += ApplyFolder;", source);
+        Assert.Contains("treemap.SetSelection(path, notify: false)", source);
+        Assert.Contains("From overall top 100:", source);
+    }
+
     private static string Source()
     {
         DirectoryInfo? directory = new(AppContext.BaseDirectory);

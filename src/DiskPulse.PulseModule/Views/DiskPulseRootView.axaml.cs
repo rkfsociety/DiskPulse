@@ -35,6 +35,7 @@ public partial class DiskPulseRootView : UserControl
     private DiskUsageSnapshot? _lastDiskUsage;
     private CancellationTokenSource? _activeOperationCts;
     private CancellationTokenSource? _usageCts;
+    private readonly Dictionary<Button, Button> _embeddedNavButtons = new();
     private ProgramsView? _programsView;
     private VolumeAnalysisView? _analysisView;
     private bool _isBusy;
@@ -72,7 +73,10 @@ public partial class DiskPulseRootView : UserControl
                     original == HistoryNavButton ? "История" : original == SettingsNavButton ? "Настройки" : "Помощь";
                 var button = new Button { Content = label, Margin = new Thickness(0, 0, 8, 8) };
                 button.Classes.Add("secondary-btn");
+                button.Classes.Add("embedded-nav-btn");
+                button.Classes.Set("active", ReferenceEquals(original, HomeNavButton));
                 button.Click += (_, _) => original.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                _embeddedNavButtons.Add(original, button);
                 EmbeddedNavigation.Children.Add(button);
             }
         }
@@ -551,7 +555,10 @@ public partial class DiskPulseRootView : UserControl
     {
         foreach (var btn in new[] { HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
         {
-            btn.Classes.Set("active", ReferenceEquals(btn, active));
+            bool selected = ReferenceEquals(btn, active);
+            btn.Classes.Set("active", selected);
+            if (_embeddedNavButtons.TryGetValue(btn, out var embedded))
+                embedded.Classes.Set("active", selected);
         }
     }
 
