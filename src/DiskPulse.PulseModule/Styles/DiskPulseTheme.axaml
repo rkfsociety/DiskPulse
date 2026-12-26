@@ -24,7 +24,7 @@
 
     <Style Selector="TextBlock.page-title">
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
-        <Setter Property="FontSize" Value="21" />
+        <Setter Property="FontSize" Value="24" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
 
@@ -46,9 +46,9 @@
     </Style>
 
     <Style Selector="Button.secondary-btn">
-        <Setter Property="Background" Value="#161C2C" />
+        <Setter Property="Background" Value="#182231" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
-        <Setter Property="BorderBrush" Value="#252E42" />
+        <Setter Property="BorderBrush" Value="#28384A" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="Padding" Value="14,8" />
         <Setter Property="CornerRadius" Value="10" />
@@ -64,23 +64,35 @@
     </Style>
 
     <Style Selector="Button.primary-btn:pressed /template/ ContentPresenter, Button.secondary-btn:pressed /template/ ContentPresenter">
-        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="Background" Value="#1B3548" />
         <Setter Property="Foreground" Value="#F1F5F9" />
     </Style>
     <Style Selector="Button.primary-btn:focus /template/ ContentPresenter, Button.secondary-btn:focus /template/ ContentPresenter">
-        <Setter Property="BorderBrush" Value="#38BDF8" />
+        <Setter Property="BorderBrush" Value="#35B8EA" />
         <Setter Property="BorderThickness" Value="1" />
+    </Style>
+
+    <!-- Native module navigation is visually distinct from action buttons. -->
+    <Style Selector="Button.module-tab">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{StaticResource Muted}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Padding" Value="14,9" />
+        <Setter Property="FontSize" Value="13.5" />
+    </Style>
+    <Style Selector="Button.module-tab:pointerover /template/ ContentPresenter">
+        <Setter Property="Background" Value="{StaticResource MutedHover}" />
     </Style>
 
     <!-- Embedded tabs mirror the actual active standalone navigation item. -->
     <Style Selector="Button.embedded-nav-btn.active">
-        <Setter Property="Background" Value="#16324A" />
-        <Setter Property="BorderBrush" Value="#38BDF8" />
+        <Setter Property="Background" Value="#1B3548" />
+        <Setter Property="BorderBrush" Value="#35B8EA" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Button.embedded-nav-btn.active /template/ ContentPresenter">
-        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="Background" Value="#1B3548" />
     </Style>
 
     <Style Selector="Button.nav-btn">
@@ -97,19 +109,19 @@
         <Setter Property="Cursor" Value="Hand" />
     </Style>
     <Style Selector="Button.nav-btn:pointerover /template/ ContentPresenter">
-        <Setter Property="Background" Value="#171D2D" />
+        <Setter Property="Background" Value="#203043" />
     </Style>
     <Style Selector="Button.nav-btn.active">
-        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="Background" Value="#1B3548" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
         <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Button.nav-btn.active /template/ ContentPresenter">
-        <Setter Property="Background" Value="#16324A" />
+        <Setter Property="Background" Value="#1B3548" />
     </Style>
 
     <Style Selector="Button.col-header">
-        <Setter Property="Background" Value="#151C2B" />
+        <Setter Property="Background" Value="#121B27" />
         <Setter Property="Foreground" Value="{StaticResource Muted}" />
         <Setter Property="BorderBrush" Value="{StaticResource Line}" />
         <Setter Property="BorderThickness" Value="0,0,1,1" />
@@ -122,13 +134,13 @@
         <Setter Property="Cursor" Value="Hand" />
     </Style>
     <Style Selector="Button.col-header:pointerover /template/ ContentPresenter">
-        <Setter Property="Background" Value="#1D2539" />
+        <Setter Property="Background" Value="#203043" />
     </Style>
 
     <Style Selector="TextBox">
         <Setter Property="Background" Value="{StaticResource InputBackground}" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
-        <Setter Property="BorderBrush" Value="#252E42" />
+        <Setter Property="BorderBrush" Value="#28384A" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="CaretBrush" Value="{StaticResource Ink}" />
@@ -137,7 +149,7 @@
     <Style Selector="ComboBox">
         <Setter Property="Background" Value="{StaticResource InputBackground}" />
         <Setter Property="Foreground" Value="{StaticResource Ink}" />
-        <Setter Property="BorderBrush" Value="#252E42" />
+        <Setter Property="BorderBrush" Value="#28384A" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="8" />
     </Style>
@@ -155,5 +167,62 @@
         <Setter Property="Padding" Value="0" />
         <Setter Property="Margin" Value="0" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+
+    <!-- Inventory cards reuse the same dark resources as the rest of the module. -->
+    <Style Selector="TextBlock.inventory-title">
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="FontSize" Value="28" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.inventory-volume-title">
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="FontSize" Value="19" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.inventory-mount">
+        <Setter Property="Foreground" Value="{StaticResource Purple}" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="TextBlock.inventory-secondary">
+        <Setter Property="Foreground" Value="{StaticResource Muted}" />
+        <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="TextBlock.inventory-value">
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="FontSize" Value="26" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.inventory-usage">
+        <Setter Property="Foreground" Value="{StaticResource AccentTeal}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="TextBlock.inventory-usage.usage-high">
+        <Setter Property="Foreground" Value="{StaticResource AccentOrange}" />
+    </Style>
+    <Style Selector="TextBlock.inventory-usage.usage-critical">
+        <Setter Property="Foreground" Value="{StaticResource Danger}" />
+    </Style>
+    <Style Selector="ProgressBar.inventory-capacity">
+        <Setter Property="Background" Value="{StaticResource Line}" />
+        <Setter Property="Foreground" Value="{StaticResource AccentTeal}" />
+        <Setter Property="CornerRadius" Value="4" />
+    </Style>
+    <Style Selector="ProgressBar.inventory-capacity.usage-high">
+        <Setter Property="Foreground" Value="{StaticResource AccentOrange}" />
+    </Style>
+    <Style Selector="ProgressBar.inventory-capacity.usage-critical">
+        <Setter Property="Foreground" Value="{StaticResource Danger}" />
+    </Style>
+    <Style Selector="Expander.inventory-expander">
+        <Setter Property="Background" Value="{StaticResource InnerCardBackground}" />
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="10" />
+        <Setter Property="Padding" Value="10,8" />
+        <Setter Property="FontSize" Value="13" />
     </Style>
 </Styles>

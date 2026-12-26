@@ -155,7 +155,13 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("!unique.Contains(key)", view);
         Assert.Contains("VolumeCapacityTrendService.Estimate(volume, selectedHistory, estimateAt, verifiedUniqueInventory: true)", view);
         Assert.Contains("VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var historyKey)", view);
-        Assert.Contains("new VolumeCapacityHistoryView(volume, history, trends.TryGetValue(historyKey, out var trend) ? trend : null)", view);
+        Assert.Contains("historySection.Expanding += (_, _) =>", view);
+        Assert.Contains("new VolumeCapacityHistoryView(volume, history,", view);
+        Assert.Contains("trends.TryGetValue(historyKey, out var trend) ? trend : null, showHeading: false)", view);
+        string expand = Section(view, "historySection.Expanding += (_, _) =>", "row.Children.Add(historySection);");
+        Assert.DoesNotContain("_service.Read(", expand);
+        Assert.DoesNotContain("_history.Read(", expand);
+        Assert.DoesNotContain("_history.Record(", expand);
         Assert.DoesNotContain("RecoverBackup(", view);
     }
 
@@ -179,5 +185,6 @@ public sealed class RootViewOperationContractTests
         var scroll = document.Descendants().Single(element => (string?)element.Attribute(x + "Name") == "HomeScroller");
         Assert.Equal("Disabled", (string?)scroll.Attribute("HorizontalScrollBarVisibility"));
         Assert.Contains("MakeResponsive(HeroGrid", Source("DiskPulseRootView.axaml.cs"));
+        Assert.Contains("button.Classes.Add(\"module-tab\");", Source("DiskPulseRootView.axaml.cs"));
     }
 }

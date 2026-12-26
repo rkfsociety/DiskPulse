@@ -74,6 +74,7 @@ public partial class DiskPulseRootView : UserControl
                 var button = new Button { Content = label, Margin = new Thickness(0, 0, 8, 8) };
                 button.Classes.Add("secondary-btn");
                 button.Classes.Add("embedded-nav-btn");
+                button.Classes.Add("module-tab");
                 button.Classes.Set("active", ReferenceEquals(original, HomeNavButton));
                 button.Click += (_, _) => original.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 _embeddedNavButtons.Add(original, button);

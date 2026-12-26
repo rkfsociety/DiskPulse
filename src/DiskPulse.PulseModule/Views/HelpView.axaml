@@ -9,17 +9,53 @@
         </ResourceDictionary>
     </UserControl.Resources>
 
-    <Border Classes="card" Padding="24" VerticalAlignment="Top">
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel>
+    <Border Classes="card" Padding="16">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel MaxWidth="1000" HorizontalAlignment="Stretch">
                 <TextBlock Text="Как пользоваться DiskPulse" Classes="page-title" />
-                <TextBlock Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" Margin="0,14,0,0" LineHeight="22"
-                           Text="1. На главной нажмите «Начать проверку».&#10;2. При необходимости выберите диски или разделы.&#10;3. Откройте «Показать детали», чтобы просмотреть файлы, отфильтровать их или снять галочки с тех, что нужно оставить.&#10;4. Отметьте категории очистки и нажмите «Очистить выбранное».&#10;5. Подтвердите удаление." />
-                <TextBlock Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,18,0,0" LineHeight="20"
-                           Text="Результат проверки действует пять минут. Занятые, недоступные и связанные со ссылками (symlink/junction) файлы безопасно пропускаются. Приложение всегда запускается без прав администратора/root; для системного Temp и защищённых системных операций по требованию запускается отдельный модуль DiskPulse.Helper (через UAC на Windows или pkexec на Linux)." />
-                <TextBlock Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,14,0,0" LineHeight="20"
-                           Text="Раздел «Программы» на Windows анализирует реестр, UserAssist и Prefetch, а на Linux — установленные пакеты dpkg/rpm/pacman/flatpak и ярлыки .desktop. После удаления можно проверить оставшиеся файлы конфигурации/кэша и удалить их после отдельного подтверждения." />
-                <TextBlock x:Name="DataPathText" Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,14,0,0" />
+                <Border Classes="inner-card" Padding="16" Margin="0,14,0,12">
+                    <StackPanel Spacing="8">
+                        <Grid ColumnDefinitions="36,*">
+                            <Border Width="28" Height="28" Background="{StaticResource PurpleLight}" CornerRadius="7" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                <TextBlock Text="1" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Purple}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="На главной нажмите «Начать проверку»." Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" LineHeight="22" VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid ColumnDefinitions="36,*">
+                            <Border Width="28" Height="28" Background="{StaticResource PurpleLight}" CornerRadius="7" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                <TextBlock Text="2" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Purple}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="При необходимости выберите диски или разделы." Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" LineHeight="22" VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid ColumnDefinitions="36,*">
+                            <Border Width="28" Height="28" Background="{StaticResource PurpleLight}" CornerRadius="7" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                <TextBlock Text="3" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Purple}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="Откройте «Показать детали», чтобы просмотреть файлы, отфильтровать их или снять галочки с тех, что нужно оставить." Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" LineHeight="22" VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid ColumnDefinitions="36,*">
+                            <Border Width="28" Height="28" Background="{StaticResource PurpleLight}" CornerRadius="7" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                <TextBlock Text="4" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Purple}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="Отметьте категории очистки и нажмите «Очистить выбранное»." Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" LineHeight="22" VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid ColumnDefinitions="36,*">
+                            <Border Width="28" Height="28" Background="{StaticResource PurpleLight}" CornerRadius="7" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                <TextBlock Text="5" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Purple}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="Подтвердите удаление." Foreground="{StaticResource Ink}" FontSize="14" TextWrapping="Wrap" LineHeight="22" VerticalAlignment="Center" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+                <Border Classes="inner-card" Padding="14" Margin="0,0,0,12">
+                    <TextBlock Foreground="{StaticResource Muted}" FontSize="13.5" TextWrapping="Wrap" LineHeight="20"
+                               Text="Результат проверки действует пять минут. Занятые, недоступные и связанные со ссылками (symlink/junction) файлы безопасно пропускаются. Приложение всегда запускается без прав администратора/root; для системного Temp и защищённых системных операций по требованию запускается отдельный модуль DiskPulse.Helper (через UAC на Windows или pkexec на Linux)." />
+                </Border>
+                <Border Classes="inner-card" Padding="14" Margin="0,0,0,12">
+                    <TextBlock Foreground="{StaticResource Muted}" FontSize="13.5" TextWrapping="Wrap" LineHeight="20"
+                               Text="Раздел «Программы» на Windows анализирует реестр, UserAssist и Prefetch, а на Linux — установленные пакеты dpkg/rpm/pacman/flatpak и ярлыки .desktop. После удаления можно проверить оставшиеся файлы конфигурации/кэша и удалить их после отдельного подтверждения." />
+                </Border>
+                <TextBlock x:Name="DataPathText" Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0" />
             </StackPanel>
         </ScrollViewer>
     </Border>

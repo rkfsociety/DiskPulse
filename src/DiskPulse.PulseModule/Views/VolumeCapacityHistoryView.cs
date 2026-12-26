@@ -36,20 +36,22 @@ public sealed class VolumeCapacityHistoryView : UserControl
     };
 
     private readonly Border _chartFrame;
+    private readonly bool _showHeading;
 
     public VolumeCapacityHistoryView(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? result,
-        VolumeCapacityTrend? trend = null)
+        VolumeCapacityTrend? trend = null, bool showHeading = true)
     {
+        _showHeading = showHeading;
         _chartFrame = new Border
         {
-            Background = Brush.Parse("#101A27"), CornerRadius = new CornerRadius(6),
+            Background = Brush.Parse("#121B27"), CornerRadius = new CornerRadius(8),
             Child = _chart, ClipToBounds = true
         };
         var card = new Border
         {
             Child = _content,
             CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(10, 7),
+            Padding = new Thickness(12, 10),
             MinWidth = 0
         };
         card.Classes.Add("inner-card");
@@ -66,11 +68,12 @@ public sealed class VolumeCapacityHistoryView : UserControl
         _content.Children.Clear();
         var data = Project(volume, result);
         _chart.SetPoints(data.Points);
-        _content.Children.Add(new TextBlock
-        {
-            Text = L("История свободного места", "Free space history"),
-            FontSize = 14, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap
-        });
+        if (_showHeading)
+            _content.Children.Add(new TextBlock
+            {
+                Text = L("История свободного места", "Free space history"),
+                FontSize = 15, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap
+            });
         if (!VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var volumeKey))
         {
             _content.Children.Add(Note(L(

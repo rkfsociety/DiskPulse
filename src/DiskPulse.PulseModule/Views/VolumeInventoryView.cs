@@ -1,5 +1,6 @@
 using System.Globalization;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -16,8 +17,12 @@ public sealed class VolumeInventoryView : UserControl
     private readonly LinuxDiskTemperatureService _linuxTemperature = new();
     private readonly WindowsDiskTemperatureService _windowsTemperature = new();
     private readonly VolumeCapacityHistoryService? _history;
-    private readonly StackPanel _rows = new() { Spacing = 8 };
-    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
+    private readonly WrapPanel _rows = new()
+    {
+        Orientation = Orientation.Horizontal,
+        HorizontalAlignment = HorizontalAlignment.Stretch
+    };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private CancellationTokenSource? _activeRead;
     private CancellationTokenSource? _activeMappingRead;
@@ -36,30 +41,51 @@ public sealed class VolumeInventoryView : UserControl
             _history = VolumeCapacityHistoryService.FromDataDirectory(dataDirectory);
         _refresh.Content = L("Обновить список", "Refresh volumes");
         _refresh.Classes.Add("secondary-btn");
-        var title = new TextBlock { Text = L("Все обнаруженные тома", "Detected volumes"), FontSize = 18, FontWeight = FontWeight.SemiBold };
-        var description = new TextBlock
-        {
-            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс накопителя можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
-                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; Drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
-            TextWrapping = TextWrapping.Wrap, Opacity = 0.8
-        };
-        var content = new StackPanel { Spacing = 8, Margin = new Thickness(20) };
-        content.Children.Add(title);
-        content.Children.Add(description);
+        AutomationProperties.SetName(_refresh, L("Обновить сведения о томах", "Refresh volume metadata"));
+        var title = StyledText(L("Накопители", "Drives"), "inventory-title");
+        var subtitle = StyledText(L("Ёмкость логических томов · только чтение",
+            "Logical volume capacity · read-only"), "inventory-secondary");
+        var heading = new StackPanel { Spacing = 3 };
+        heading.Children.Add(title);
+        heading.Children.Add(subtitle);
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
+        header.Children.Add(heading);
+        Grid.SetColumn(_refresh, 1);
+        _refresh.VerticalAlignment = VerticalAlignment.Center;
+        header.Children.Add(_refresh);
+
+        // Длинные пояснения доступны в одном месте, а не повторяются в карточках.
+        var notes = new StackPanel { Spacing = 6 };
+        notes.Children.Add(StyledText(L(
+            "Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс накопителя можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
+            "Appearing here does not authorize cleanup. Type describes the logical volume. Drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."), "inventory-secondary"));
+        notes.Children.Add(StyledText(L(
+            "Цвет полосы относится только к занятому объёму: от 85% — высокая заполненность, от 95% — почти полный том. Это не оценка здоровья устройства.",
+            "Bar color refers only to capacity usage: from 85% high usage, from 95% nearly full. It is not a drive health score."), "inventory-secondary"));
         if (_history is not null)
-            content.Children.Add(new TextBlock
-            {
-                Text = L("Обновление списка сохраняет числовую историю томов Windows не чаще раза в час. Без имён файлов и путей.",
-                    "Refreshing the list records numerical Windows volume history at most once an hour. No file names or paths."),
-                TextWrapping = TextWrapping.Wrap, Opacity = 0.8
-            });
-        content.Children.Add(_refresh);
-        content.Children.Add(_status);
+            notes.Children.Add(StyledText(L(
+                "Обновление списка сохраняет числовую историю томов Windows не чаще раза в час. Без имён файлов и путей.",
+                "Refreshing the list records numerical Windows volume history at most once an hour. No file names or paths."), "inventory-secondary"));
+        var info = Section(L("О данных и измерениях", "About data and measurements"), notes);
+        var content = new StackPanel { Spacing = 12, Margin = new Thickness(0, 0, 0, 4) };
+        _status.Classes.Add("inventory-secondary");
+        var statusPanel = new Border { Child = _status, Padding = new Thickness(12, 8), Classes = { "inner-card" } };
+        content.Children.Add(header);
+        content.Children.Add(statusPanel);
+        content.Children.Add(info);
         content.Children.Add(_rows);
+        content.SizeChanged += (_, e) =>
+        {
+            // Реальный viewport модуля, а не размер экрана или одна фиксированная ширина.
+            var cardWidth = GetCardWidth(e.NewSize.Width);
+            if (cardWidth > 0 && (double.IsNaN(_rows.ItemWidth) || Math.Abs(_rows.ItemWidth - cardWidth) >= 1))
+                _rows.ItemWidth = cardWidth;
+        };
         Content = new ScrollViewer
         {
             Content = content,
-            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
         };
 
         _refresh.Click += (_, _) => _ = ReloadAsync(recordObservation: true);
@@ -142,71 +168,161 @@ public sealed class VolumeInventoryView : UserControl
         }
     }
 
+    /// <summary>Ширина одной карточки в DIP: 1–4 колонки с учётом фактического viewport.</summary>
+    public static double GetCardWidth(double availableWidth)
+    {
+        if (!double.IsFinite(availableWidth) || availableWidth <= 0) return 0;
+        int columns = (int)Math.Clamp(Math.Floor(availableWidth / 340d), 1d, 4d);
+        // Округление вниз не создаёт лишний перенос от дробной ширины.
+        return Math.Floor(availableWidth / columns);
+    }
+
+    /// <summary>Проекция наблюдаемой ёмкости; отсутствующие или противоречивые данные не заменяются нулём.</summary>
+    public static (decimal? UsedPercent, string Level) DescribeUsage(VolumeInventoryEntry volume)
+    {
+        if (volume.TotalBytes is not long total || total <= 0 || volume.UsedBytes is not long used || used < 0 || used > total ||
+            volume.FreeBytes is not long free || free < 0 || free != total - used)
+            return (null, "unknown");
+        decimal percent = (decimal)used * 100m / total;
+        return (percent, percent >= 95m ? "critical" : percent >= 85m ? "high" : "normal");
+    }
+
+    private static TextBlock StyledText(string text, string style)
+    {
+        var block = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap };
+        block.Classes.Add(style);
+        return block;
+    }
+
+    private static Expander Section(string title, Control? content = null)
+    {
+        var expander = new Expander
+        {
+            Header = title, Content = content, IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
+        expander.Classes.Add("inventory-expander");
+        return expander;
+    }
+
+    private static StackPanel Metric(string name, long? bytes)
+    {
+        var column = new StackPanel { Spacing = 3 };
+        column.Children.Add(StyledText(name, "inventory-secondary"));
+        column.Children.Add(StyledText(Capacity(bytes), "inventory-value"));
+        return column;
+    }
+
     private Control Render(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? history,
         IReadOnlyDictionary<string, VolumeCapacityTrend> trends)
     {
         var roots = volume.MountPaths.Count > 0
             ? string.Join(" · ", volume.MountPaths)
             : L("Точка монтирования отсутствует", "No mount point");
-        var title = new TextBlock
-        {
-            Text = $"{volume.Label ?? "—"}  •  {roots}",
-            FontWeight = FontWeight.SemiBold,
-            TextWrapping = TextWrapping.Wrap
-        };
-        var detail = new TextBlock
-        {
-            Text = $"{volume.FileSystem ?? "—"}  •  {Kind(volume.Kind)}  •  {Availability(volume.Availability)}",
-            TextWrapping = TextWrapping.Wrap, Opacity = 0.8
-        };
-        var capacity = new TextBlock
-        {
-            Text = L($"Всего: {Capacity(volume.TotalBytes)}  •  Занято: {Capacity(volume.UsedBytes)}  •  Свободно: {Capacity(volume.FreeBytes)}",
-                $"Total: {Capacity(volume.TotalBytes)}  •  Used: {Capacity(volume.UsedBytes)}  •  Free: {Capacity(volume.FreeBytes)}"),
-            TextWrapping = TextWrapping.Wrap
-        };
-        if (volume.TotalBytes is long total && total > 0 && volume.UsedBytes is long used)
-            capacity.Text += $"  ({used * 100d / total:0.#}%)";
+        string label = string.IsNullOrWhiteSpace(volume.Label) ? L("Без метки", "Unlabeled volume") : volume.Label;
+        var title = StyledText(label, "inventory-volume-title");
+        var mount = StyledText(roots, "inventory-mount");
+        var details = StyledText($"{volume.FileSystem ?? "—"}  ·  {Kind(volume.Kind)}  ·  {Availability(volume.Availability)}", "inventory-secondary");
 
-        var row = new StackPanel { Spacing = 4 };
-        row.Children.Add(title);
-        row.Children.Add(detail);
-        row.Children.Add(capacity);
+        var row = new StackPanel { Spacing = 10 };
+        var identity = new StackPanel { Spacing = 3 };
+        identity.Children.Add(title);
+        identity.Children.Add(mount);
+        identity.Children.Add(details);
+        row.Children.Add(identity);
+
+        var metrics = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 12 };
+        metrics.Children.Add(Metric(L("Свободно", "Free"), volume.FreeBytes));
+        var usedMetric = Metric(L("Занято", "Used"), volume.UsedBytes);
+        Grid.SetColumn(usedMetric, 1);
+        metrics.Children.Add(usedMetric);
+        row.Children.Add(metrics);
+
+        var (percent, level) = DescribeUsage(volume);
+        var capacity = new StackPanel { Spacing = 5 };
+        var total = StyledText(L($"Всего: {Capacity(volume.TotalBytes)}", $"Total: {Capacity(volume.TotalBytes)}"), "inventory-secondary");
+        capacity.Children.Add(total);
+        if (percent is decimal observedPercent)
+        {
+            var progress = new ProgressBar
+            {
+                Minimum = 0, Maximum = 100, Value = (double)observedPercent,
+                HorizontalAlignment = HorizontalAlignment.Stretch, Height = 8
+            };
+            progress.Classes.Add("inventory-capacity");
+            progress.Classes.Add("usage-" + level);
+            AutomationProperties.SetName(progress, L($"Занято {observedPercent:0.#}%", $"Used {observedPercent:0.#}%"));
+            capacity.Children.Add(progress);
+            string usage = L($"Занято {observedPercent:0.#}%", $"Used {observedPercent:0.#}%");
+            if (level == "critical") usage += L(" · Почти полный том", " · Nearly full");
+            else if (level == "high") usage += L(" · Высокая заполненность", " · High usage");
+            var usageText = StyledText(usage, "inventory-usage");
+            usageText.Classes.Add("usage-" + level);
+            capacity.Children.Add(usageText);
+        }
+        else
+            capacity.Children.Add(StyledText(L("Заполненность неизвестна", "Usage unavailable"), "inventory-secondary"));
         if (volume.AvailableBytes.HasValue && volume.AvailableBytes != volume.FreeBytes)
-            row.Children.Add(new TextBlock
-            {
-                Text = L($"Доступно пользователю: {Capacity(volume.AvailableBytes)}",
-                    $"Available to user: {Capacity(volume.AvailableBytes)}"),
-                TextWrapping = TextWrapping.Wrap
-            });
-        if (volume.MountPaths.Count == 0 || !string.IsNullOrEmpty(volume.Source))
-            row.Children.Add(new TextBlock
-            {
-                Text = volume.Source ?? volume.LogicalId,
-                Opacity = 0.7,
-                TextWrapping = TextWrapping.Wrap
-            });
+            capacity.Children.Add(StyledText(L($"Доступно пользователю: {Capacity(volume.AvailableBytes)}",
+                $"Available to user: {Capacity(volume.AvailableBytes)}"), "inventory-secondary"));
+        row.Children.Add(capacity);
+
         bool windowsLocal = OperatingSystem.IsWindows() && (volume.Kind is VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)
             && WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volume.LogicalId, out _);
         bool linuxLocal = OperatingSystem.IsLinux() && volume.MountPaths.Count == 1 &&
             !string.IsNullOrWhiteSpace(volume.Source) && !string.IsNullOrWhiteSpace(volume.FileSystem) &&
             VolumeInventoryService.CanProbeLinuxMount(new VolumeInventoryService.LinuxMount(
                 volume.LogicalId, volume.MountPaths[0], volume.FileSystem, volume.Source));
-        if (windowsLocal || linuxLocal)
+
+        if (windowsLocal || linuxLocal || volume.MountPaths.Count == 0 || !string.IsNullOrEmpty(volume.Source))
         {
-            var detailText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
-            var button = new Button { Content = L("Проверить накопители", "Inspect drives"), HorizontalAlignment = HorizontalAlignment.Left };
-            button.Classes.Add("secondary-btn");
-            var generation = _snapshotGeneration;
-            var temperaturePanel = new StackPanel { Spacing = 5 };
-            button.Click += async (_, _) => await LoadMappingAsync(volume, generation, button, detailText, temperaturePanel);
-            row.Children.Add(button);
-            row.Children.Add(detailText);
-            if (linuxLocal || windowsLocal) row.Children.Add(temperaturePanel);
+            var metadata = new StackPanel { Spacing = 6 };
+            if (volume.MountPaths.Count == 0 || !string.IsNullOrEmpty(volume.Source))
+                metadata.Children.Add(StyledText(volume.Source ?? volume.LogicalId, "inventory-secondary"));
+            if (windowsLocal || linuxLocal)
+            {
+                var detailText = StyledText("", "inventory-secondary");
+                detailText.IsVisible = false;
+                var button = new Button { Content = L("Проверить накопители", "Inspect drives"), HorizontalAlignment = HorizontalAlignment.Left };
+                button.Classes.Add("secondary-btn");
+                var generation = _snapshotGeneration;
+                var temperaturePanel = new StackPanel { Spacing = 5 };
+                button.Click += async (_, _) =>
+                {
+                    detailText.IsVisible = true;
+                    await LoadMappingAsync(volume, generation, button, detailText, temperaturePanel);
+                };
+                metadata.Children.Add(button);
+                metadata.Children.Add(detailText);
+                temperaturePanel.HorizontalAlignment = HorizontalAlignment.Stretch;
+                metadata.Children.Add(temperaturePanel);
+            }
+            // Раскрытие само по себе не запускает аппаратный запрос.
+            row.Children.Add(Section(L("Сведения и датчики", "Details and sensors"), metadata));
         }
         if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var historyKey))
-            row.Children.Add(new VolumeCapacityHistoryView(volume, history, trends.TryGetValue(historyKey, out var trend) ? trend : null));
-        return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
+        {
+            var historySection = Section(L("История свободного места", "Free space history"));
+            AutomationProperties.SetName(historySection, L($"История свободного места · {label} · {roots}",
+                $"Free space history · {label} · {roots}"));
+            // Только уже прочитанные измерения; график строится один раз при
+            // раскрытии, без нового опроса тома или записи истории.
+            historySection.Expanding += (_, _) =>
+            {
+                if (historySection.Content is null)
+                    historySection.Content = new VolumeCapacityHistoryView(volume, history,
+                        trends.TryGetValue(historyKey, out var trend) ? trend : null, showHeading: false);
+            };
+            row.Children.Add(historySection);
+        }
+        var card = new Border
+        {
+            Child = row, Padding = new Thickness(16), Margin = new Thickness(0, 0, 12, 12),
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        card.Classes.Add("card");
+        return card;
     }
 
     private async Task LoadMappingAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock detail, StackPanel temperaturePanel)
@@ -423,7 +539,7 @@ public sealed class VolumeInventoryView : UserControl
 
     private static string Capacity(long? bytes)
     {
-        if (!bytes.HasValue) return "—";
+        if (bytes is not >= 0) return "—";
         string[] units = Russian ? ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"] : ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
         var value = (double)bytes.Value;
         var unit = 0;

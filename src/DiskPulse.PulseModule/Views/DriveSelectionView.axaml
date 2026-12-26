@@ -9,20 +9,26 @@
         </ResourceDictionary>
     </UserControl.Resources>
 
-    <Border Classes="card" Padding="24" VerticalAlignment="Top">
-        <StackPanel>
-            <TextBlock Text="Выбор дисков и томов" Classes="page-title" />
-            <TextBlock Text="По умолчанию выбран системный диск. Проверяются только известные Temp, кэши браузеров и корзина — произвольные пользовательские папки не сканируются."
-                       Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,6,0,14" />
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,12" Spacing="8">
-                <Button Content="Выбрать все" Classes="secondary-btn" Click="SelectAllButton_Click" />
-                <Button Content="Снять все" Classes="secondary-btn" Click="ClearAllButton_Click" />
+    <Border Classes="card" Padding="16">
+        <Grid RowDefinitions="Auto,Auto,*,Auto" MaxWidth="1000" HorizontalAlignment="Stretch">
+            <StackPanel Grid.Row="0">
+                <TextBlock Text="Выбор дисков и томов" Classes="page-title" />
+                <TextBlock Text="По умолчанию выбран системный диск. Проверяются только известные Temp, кэши браузеров и корзина — произвольные пользовательские папки не сканируются."
+                           Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap" Margin="0,6,0,14" />
             </StackPanel>
-            <StackPanel x:Name="DrivePanel" />
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0" Spacing="10">
-                <Button Content="Назад" Classes="secondary-btn" Click="BackButton_Click" />
-                <Button Content="Применить" Classes="primary-btn" FontSize="14" Padding="18,10" Click="ApplyButton_Click" />
-            </StackPanel>
-        </StackPanel>
+            <WrapPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
+                <Button Content="Выбрать все" Classes="secondary-btn" Margin="0,0,8,6" Click="SelectAllButton_Click" />
+                <Button Content="Снять все" Classes="secondary-btn" Margin="0,0,8,6" Click="ClearAllButton_Click" />
+            </WrapPanel>
+            <Border Grid.Row="2" Classes="inner-card" Padding="14">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="DrivePanel" Spacing="6" />
+                </ScrollViewer>
+            </Border>
+            <WrapPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0">
+                <Button Content="Назад" Classes="secondary-btn" Margin="0,0,8,6" Click="BackButton_Click" />
+                <Button Content="Применить" Classes="primary-btn" FontSize="14" Padding="18,10" Margin="0,0,8,6" Click="ApplyButton_Click" />
+            </WrapPanel>
+        </Grid>
     </Border>
 </UserControl>

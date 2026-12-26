@@ -66,7 +66,7 @@ public sealed class VolumeAnalysisView : UserControl
         _cancel.Content = L("Отменить", "Cancel");
         _cancel.Classes.Add("secondary-btn");
 
-        var title = Heading(L("Анализ пространства", "Space analysis"), 20);
+        var title = Heading(L("Анализ пространства", "Space analysis"), 28);
         var description = Note(L(
             "Только чтение метаданных выбранного тома. Анализ не читает содержимое файлов, ничего не удаляет и не отправляет. Логические размеры по именам могут включать жёсткие ссылки несколько раз; физическое место неизвестно.",
             "Read-only metadata of the selected volume. Analysis does not read file contents, delete or transmit anything. Logical lengths by name can include hard links more than once; physical space is unknown."));
@@ -82,7 +82,7 @@ public sealed class VolumeAnalysisView : UserControl
         selection.Children.Add(buttons);
         selection.Children.Add(_progress);
         selection.Children.Add(_status);
-        var content = new StackPanel { Spacing = 12, Margin = new Thickness(16) };
+        var content = new StackPanel { Spacing = 14, Margin = new Thickness(0, 0, 0, 4) };
         content.Children.Add(title);
         content.Children.Add(description);
         content.Children.Add(Card(selection));
@@ -435,7 +435,7 @@ public sealed class VolumeAnalysisView : UserControl
         overview.Children.Add(Note(L(
             $"Проверено: {t.FinishedAtUtc.ToLocalTime():g} · {Elapsed(t.FinishedAtUtc - t.StartedAtUtc)}",
             $"Checked: {t.FinishedAtUtc.ToLocalTime():g} · {Elapsed(t.FinishedAtUtc - t.StartedAtUtc)}")));
-        overview.Children.Add(Heading(logical, 24));
+        overview.Children.Add(Heading(logical, 28));
         overview.Children.Add(Note(L("Наблюдаемые логические байты по именам · не физическое место",
             "Observed logical bytes by name · not physical space")));
         overview.Children.Add(Note(L(
@@ -467,7 +467,7 @@ public sealed class VolumeAnalysisView : UserControl
         Avalonia.Automation.AutomationProperties.SetName(categoryFilter, L("Категория файлов", "File category"));
         var categoryButtons = new Dictionary<VolumeFileClass, Button>();
         var chart = new StackPanel { Spacing = 7 };
-        chart.Children.Add(Heading(L("Категории", "Categories"), 15));
+        chart.Children.Add(Heading(L("Категории", "Categories"), 18));
         chart.Children.Add(Note(L("Доли наблюдаемых логических размеров, не заполнение диска. Категории определены по именам, не по содержимому.",
             "Share of observed logical lengths, not disk usage. Categories are name-based, not content-based.")));
         foreach (var category in result.Categories.OrderByDescending(c => c.LogicalBytesByName))
@@ -496,10 +496,9 @@ public sealed class VolumeAnalysisView : UserControl
         }
         if (!result.Categories.Any(c => c.ObservedFiles > 0))
             chart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
-        _results.Children.Add(Card(chart));
 
         var ageChart = new StackPanel { Spacing = 5 };
-        ageChart.Children.Add(Heading(L("Давность последней записи", "Last modification age"), 15));
+        ageChart.Children.Add(Heading(L("Давность последней записи", "Last modification age"), 18));
         ageChart.Children.Add(Note(L(
             "Независимая группировка тех же файлов. Дата записи не показывает, когда файл использовали; это не рекомендация удалить.",
             "A separate grouping of the same files. Last modification is not last use and is not deletion advice.")));
@@ -511,7 +510,7 @@ public sealed class VolumeAnalysisView : UserControl
         }
         if (!result.Ages.Any(a => a.ObservedFiles > 0))
             ageChart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
-        _results.Children.Add(Card(ageChart));
+        _results.Children.Add(ResponsivePair(Card(chart), Card(ageChart)));
 
         var treemap = new FolderTreemapView(result);
         _results.Children.Add(Card(treemap));
@@ -522,11 +521,11 @@ public sealed class VolumeAnalysisView : UserControl
         var clearFilter = new Button { Content = L("Сбросить выбор папки", "Clear folder selection"),
             HorizontalAlignment = HorizontalAlignment.Left, IsEnabled = false };
         clearFilter.Classes.Add("secondary-btn");
-        folders.Children.Add(Heading(L("Папки в корне · до 100", "Top-level folders · up to 100"), 15));
+        folders.Children.Add(Heading(L("Папки в корне · до 100", "Top-level folders · up to 100"), 18));
         folders.Children.Add(Note(L("Только наблюдавшиеся потомки, не гарантированный полный размер.", "Observed descendants only, not a guaranteed complete size.")));
         folders.Children.Add(clearFilter);
 
-        var fileTitle = Heading(L("Крупнейшие файлы · до 100", "Largest files · up to 100"), 15);
+        var fileTitle = Heading(L("Крупнейшие файлы · до 100", "Largest files · up to 100"), 18);
         var filterNote = Note("");
         var search = new TextBox { Watermark = L("Поиск по пути в топ-100", "Search paths in top 100") };
         Avalonia.Automation.AutomationProperties.SetName(search, L("Поиск файлов", "File search"));
@@ -657,18 +656,17 @@ public sealed class VolumeAnalysisView : UserControl
     private static Control PathRow(string relativePath, string size)
     {
         var row = new StackPanel { Spacing = 2 };
-        row.Children.Add(Heading(relativePath, 12));
+        row.Children.Add(Heading(relativePath, 13));
         row.Children.Add(Note(size));
-        return new Border { Child = row, Padding = new Thickness(6),
-            Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)), CornerRadius = new CornerRadius(5) };
+        return new Border { Child = row, Padding = new Thickness(8), Classes = { "inner-card" } };
     }
 
     private static Border Card(Control child)
     {
         var box = new Border
         {
-            Child = child, Padding = new Thickness(12), CornerRadius = new CornerRadius(8),
-            Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180))
+            Child = child, Padding = new Thickness(16), VerticalAlignment = VerticalAlignment.Top,
+            Classes = { "card" }
         };
         return box;
     }
@@ -679,7 +677,7 @@ public sealed class VolumeAnalysisView : UserControl
     };
     private static TextBlock Note(string text) => new()
     {
-        Text = text, TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+        Text = text, TextWrapping = TextWrapping.Wrap, Classes = { "inventory-secondary" }
     };
 
     private static string Capacity(long bytes, bool overflow = false)

@@ -1,22 +1,23 @@
 <ResourceDictionary xmlns="https://github.com/avaloniaui"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <SolidColorBrush x:Key="WindowBackground" Color="#0B1118" />
-    <SolidColorBrush x:Key="PanelBackground" Color="#101822" />
-    <SolidColorBrush x:Key="CardBackground" Color="#C8152533" />
-    <SolidColorBrush x:Key="InnerCardBackground" Color="#B50E1823" />
-    <SolidColorBrush x:Key="InputBackground" Color="#D51B2B3B" />
-    <SolidColorBrush x:Key="Line" Color="#3A354A5D" />
+    <SolidColorBrush x:Key="WindowBackground" Color="#0D131D" />
+    <SolidColorBrush x:Key="PanelBackground" Color="#111A26" />
+    <SolidColorBrush x:Key="CardBackground" Color="#182231" />
+    <SolidColorBrush x:Key="InnerCardBackground" Color="#121B27" />
+    <SolidColorBrush x:Key="InputBackground" Color="#121B27" />
+    <SolidColorBrush x:Key="Line" Color="#28384A" />
     <SolidColorBrush x:Key="Ink" Color="#F1F5F9" />
-    <SolidColorBrush x:Key="Muted" Color="#94A3B8" />
-    <SolidColorBrush x:Key="MutedHover" Color="#1D2436" />
-    <SolidColorBrush x:Key="Purple" Color="#38BDF8" />
-    <SolidColorBrush x:Key="PurpleHover" Color="#7DD3FC" />
-    <SolidColorBrush x:Key="PurpleLight" Color="#16324A" />
-    <SolidColorBrush x:Key="AccentTeal" Color="#38B2AC" />
-    <SolidColorBrush x:Key="AccentGreen" Color="#34D399" />
-    <SolidColorBrush x:Key="AccentOrange" Color="#EF8E5B" />
-    <SolidColorBrush x:Key="AccentBlue" Color="#5B8DEF" />
-    <SolidColorBrush x:Key="Danger" Color="#EF4444" />
+    <SolidColorBrush x:Key="Muted" Color="#9BAABD" />
+    <SolidColorBrush x:Key="Subtle" Color="#718398" />
+    <SolidColorBrush x:Key="MutedHover" Color="#203043" />
+    <SolidColorBrush x:Key="Purple" Color="#35B8EA" />
+    <SolidColorBrush x:Key="PurpleHover" Color="#79D5F6" />
+    <SolidColorBrush x:Key="PurpleLight" Color="#1B3548" />
+    <SolidColorBrush x:Key="AccentTeal" Color="#39D4B3" />
+    <SolidColorBrush x:Key="AccentGreen" Color="#39D4B3" />
+    <SolidColorBrush x:Key="AccentOrange" Color="#F3B75B" />
+    <SolidColorBrush x:Key="AccentBlue" Color="#5B9FEF" />
+    <SolidColorBrush x:Key="Danger" Color="#F36E78" />
 
-    <SolidColorBrush x:Key="PrimaryGradient" Color="#38BDF8" />
+    <SolidColorBrush x:Key="PrimaryGradient" Color="#35B8EA" />
 </ResourceDictionary>
