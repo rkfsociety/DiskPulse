@@ -11,14 +11,19 @@ public sealed record VolumeFileIndexLimits(
 public enum VolumeFileIndexStatus
 {
     SavedComplete, SavedPartial, AvailableComplete, AvailablePartial, Empty, IdentityUnavailable,
-    VolumeMismatch, LimitReached, Cancelled, Busy, RecoveryRequired, Corrupt, Unavailable
+    VolumeMismatch, LimitReached, Cancelled, Busy, RecoveryRequired, Corrupt, Unavailable,
+    ConsentRequired, UnsupportedPlatform, Cleared, ClearPartial
 }
 
 /// <summary>Only a relative path, entry kind and per-name logical length. No content/physical identity.</summary>
 public sealed record VolumeFileIndexEntry(string RelativePath, VolumeTraversalEntryKind Kind, long? LogicalBytes);
 
 public sealed record VolumeFileIndexDescriptor(
-    string VolumeKey, long Records, VolumeTraversalEndReason EndReason, bool Complete, DateTimeOffset SavedAtUtc);
+    string VolumeKey, long Records, VolumeTraversalEndReason EndReason, bool Complete, DateTimeOffset SavedAtUtc)
+{
+    /// <summary>Null for a legacy v1 snapshot; otherwise observed excluded directory-boundary entries.</summary>
+    public long? SkippedExcludedDirectories { get; init; }
+}
 
 public sealed record VolumeFileIndexWriteResult(VolumeFileIndexStatus Status, VolumeFileIndexDescriptor? Snapshot = null);
 
@@ -26,23 +31,26 @@ public sealed record VolumeFileIndexSearchResult(
     VolumeFileIndexStatus Status, VolumeFileIndexDescriptor? Snapshot,
     IReadOnlyList<VolumeFileIndexEntry> Matches, long TotalMatches)
 {
-    public bool MoreMatches => TotalMatches > Matches.Count;
+    public long Offset { get; init; }
+    public bool MoreMatches => TotalMatches > Offset + Matches.Count;
 }
 
 /// <summary>
 /// A single bounded local snapshot, not a database. The caller must provide a fresh inventory
-/// resolver and a serial, awaited producer of traversal records. This service never scans a
-/// volume, reads file contents, resolves a stored relative path, or authorizes cleanup.
+/// resolver and a serial, awaited producer of traversal records. Only the explicit opt-in
+/// BuildFromVolumeAsync invokes read-only traversal; no file content or cleanup authority.
 /// </summary>
-public sealed class VolumeFileIndexService
+public sealed partial class VolumeFileIndexService
 {
     internal const int HardMaxRecords = 1_000_000;
     internal const long HardMaxBytes = 128L * 1024 * 1024;
     internal const int HardMaxPathBytes = 8192;
     internal const int MaxSearchResults = 500;
-    private const int FooterBytes = 1 + 8 + 1 + 1 + 8 + 32;
+    private const int LegacyFooterBytes = 1 + 8 + 1 + 1 + 8 + 32;
+    private const int FooterBytes = LegacyFooterBytes + 8;
     private const byte DirectoryMarker = 1, FileMarker = 2, FooterMarker = 127;
-    private static readonly byte[] Magic = "DPFI0001"u8.ToArray();
+    private static readonly byte[] LegacyMagic = "DPFI0001"u8.ToArray();
+    private static readonly byte[] Magic = "DPFI0002"u8.ToArray();
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly TimeSpan InventoryMaximumAge = TimeSpan.FromMinutes(2);
     private static readonly FileAttributes UnsafeAttributes =
@@ -91,15 +99,26 @@ public sealed class VolumeFileIndexService
         Func<CancellationToken, VolumeInventorySnapshot> readFreshInventory,
         string query,
         int maxResults = 100,
+        CancellationToken cancellationToken = default) =>
+        SearchPageAsync(selectedVolume, selectedMountPath, readFreshInventory, query, maxResults, 0, cancellationToken);
+
+    /// <summary>A bounded page, still validated against every record and the integrity trailer.</summary>
+    public Task<VolumeFileIndexSearchResult> SearchPageAsync(
+        VolumeInventoryEntry selectedVolume,
+        string selectedMountPath,
+        Func<CancellationToken, VolumeInventorySnapshot> readFreshInventory,
+        string query,
+        int maxResults,
+        long offset,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(selectedVolume);
         ArgumentNullException.ThrowIfNull(readFreshInventory);
         ArgumentNullException.ThrowIfNull(query);
-        if (query.Length > 256 || query.Any(char.IsControl) || maxResults is < 1 or > MaxSearchResults)
+        if (query.Length > 256 || query.Any(char.IsControl) || maxResults is < 1 or > MaxSearchResults || offset is < 0 or > HardMaxRecords)
             throw new ArgumentOutOfRangeException(nameof(query), "The query or result limit is too large or invalid.");
         return Task.Run(() => SearchCore(selectedVolume, selectedMountPath, readFreshInventory, query,
-            maxResults, cancellationToken));
+            maxResults, offset, cancellationToken));
     }
 
     private async Task<VolumeFileIndexWriteResult> SaveCoreAsync(
@@ -137,7 +156,8 @@ public sealed class VolumeFileIndexService
                     summary.ObservedDirectories < 1 ||
                     summary.ObservedFiles != writer.Files ||
                     summary.ObservedDirectories - 1 != writer.Directories ||
-                    summary.ExaminedEntries < writer.Count)
+                    summary.ExaminedEntries < writer.Count || (summary.SkippedExcludedDirectories is < 0 or > 5_000_000) ||
+                    summary.SkippedExcludedDirectories > summary.ExaminedEntries - writer.Count)
                     return new(VolumeFileIndexStatus.Unavailable);
 
                 descriptor = writer.Finish(summary);
@@ -177,7 +197,7 @@ public sealed class VolumeFileIndexService
     }
 
     private VolumeFileIndexSearchResult SearchCore(VolumeInventoryEntry selectedVolume, string mountPath,
-        Func<CancellationToken, VolumeInventorySnapshot> inventory, string query, int maxResults, CancellationToken token)
+        Func<CancellationToken, VolumeInventorySnapshot> inventory, string query, int maxResults, long offset, CancellationToken token)
     {
         FileStream? lease = null;
         static VolumeFileIndexSearchResult NoResult(VolumeFileIndexStatus status) => new(status, null, [], 0);
@@ -199,7 +219,7 @@ public sealed class VolumeFileIndexService
             VolumeFileIndexSearchResult result;
             using (var stream = new FileStream(PrimaryPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                result = ReadSnapshot(stream, key, query.Replace('\\', '/'), maxResults, token);
+                result = ReadSnapshot(stream, key, query.Replace('\\', '/'), maxResults, offset, token);
             }
 
             // Do not hand over results from a stale or substituted volume.
@@ -282,24 +302,28 @@ public sealed class VolumeFileIndexService
             WriteInt64(_stream, _hash, Count);
             WriteMarker(_stream, _hash, (byte)summary.EndReason);
             WriteMarker(_stream, _hash, summary.HasCompleteCoverage ? (byte)1 : (byte)0);
+            WriteInt64(_stream, _hash, summary.SkippedExcludedDirectories);
             WriteInt64(_stream, _hash, savedAt.ToUnixTimeMilliseconds());
             _stream.Write(_hash.GetHashAndReset());
-            return new(_key, Count, summary.EndReason, summary.HasCompleteCoverage, savedAt);
+            return new(_key, Count, summary.EndReason, summary.HasCompleteCoverage, savedAt)
+                { SkippedExcludedDirectories = summary.SkippedExcludedDirectories };
         }
 
         public void Dispose() => _hash.Dispose();
     }
 
     private static VolumeFileIndexSearchResult ReadSnapshot(FileStream stream, string expectedKey,
-        string query, int maxResults, CancellationToken token)
+        string query, int maxResults, long offset, CancellationToken token)
     {
         long initialLength = stream.Length;
-        if (initialLength < Magic.Length + 32 + FooterBytes || initialLength > HardMaxBytes)
+        if (initialLength < Magic.Length + 32 + LegacyFooterBytes || initialLength > HardMaxBytes)
             throw new InvalidDataException("Invalid index length.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> header = stackalloc byte[8];
         ReadHashed(stream, hash, header);
-        if (!header.SequenceEqual(Magic)) throw new InvalidDataException("Unknown index schema.");
+        bool legacy = header.SequenceEqual(LegacyMagic);
+        if (!legacy && !header.SequenceEqual(Magic)) throw new InvalidDataException("Unknown index schema.");
+        int footerBytes = legacy ? LegacyFooterBytes : FooterBytes;
         Span<byte> storedKey = stackalloc byte[32];
         ReadHashed(stream, hash, storedKey);
         if (!storedKey.SequenceEqual(Convert.FromHexString(expectedKey)))
@@ -311,7 +335,7 @@ public sealed class VolumeFileIndexService
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            if (stream.Position > initialLength - FooterBytes)
+            if (stream.Position > initialLength - footerBytes)
                 throw new InvalidDataException("Missing index footer.");
             byte marker = ReadMarker(stream, hash);
             if (marker == FooterMarker) break;
@@ -319,7 +343,7 @@ public sealed class VolumeFileIndexService
                 throw new InvalidDataException("Invalid index record.");
             int length = ReadInt32(stream, hash);
             long logical = ReadInt64(stream, hash);
-            if (length is < 1 or > HardMaxPathBytes || stream.Position + length + FooterBytes > initialLength ||
+            if (length is < 1 or > HardMaxPathBytes || stream.Position + length + footerBytes > initialLength ||
                 (marker == DirectoryMarker && logical != -1) || (marker == FileMarker && logical < 0))
                 throw new InvalidDataException("Invalid index entry length.");
             Span<byte> bytes = pathBuffer.AsSpan(0, length);
@@ -329,17 +353,19 @@ public sealed class VolumeFileIndexService
                 throw new InvalidDataException("Non-canonical relative index path.");
             if (!path.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
             totalMatches++;
-            if (matches.Count < maxResults)
+            if (totalMatches > offset && matches.Count < maxResults)
                 matches.Add(new(path, marker == FileMarker ? VolumeTraversalEntryKind.File : VolumeTraversalEntryKind.Directory,
                     marker == FileMarker ? logical : null));
         }
         long storedCount = ReadInt64(stream, hash);
         var reason = (VolumeTraversalEndReason)ReadMarker(stream, hash);
         byte complete = ReadMarker(stream, hash);
+        long? excluded = legacy ? null : ReadInt64(stream, hash);
         long timestamp = ReadInt64(stream, hash);
         if (storedCount != records || complete > 1 || !Enum.IsDefined(reason) ||
             reason is VolumeTraversalEndReason.RootUnavailable or VolumeTraversalEndReason.BoundaryUnavailable ||
-            (complete == 1 && reason != VolumeTraversalEndReason.Exhausted) ||
+            (complete == 1 && (reason != VolumeTraversalEndReason.Exhausted || excluded is > 0)) ||
+            (excluded is < 0 or > 5_000_000) ||
             timestamp is < 0 or > 253402300799999L)
             throw new InvalidDataException("Invalid index footer.");
         Span<byte> expectedHash = stackalloc byte[32];
@@ -349,9 +375,9 @@ public sealed class VolumeFileIndexService
             throw new InvalidDataException("Index checksum mismatch.");
         token.ThrowIfCancellationRequested();
         var descriptor = new VolumeFileIndexDescriptor(expectedKey, records, reason, complete == 1,
-            DateTimeOffset.FromUnixTimeMilliseconds(timestamp));
+            DateTimeOffset.FromUnixTimeMilliseconds(timestamp)) { SkippedExcludedDirectories = excluded };
         return new(descriptor.Complete ? VolumeFileIndexStatus.AvailableComplete : VolumeFileIndexStatus.AvailablePartial,
-            descriptor, matches, totalMatches);
+            descriptor, matches, totalMatches) { Offset = offset };
     }
 
     internal static bool TryNormalizeRelativePath(string? candidate, out string normalized)
@@ -471,7 +497,7 @@ public sealed class VolumeFileIndexService
         {
             lease = new FileStream(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             // Do not write to the lock file and reject any already visible unsafe path.
-            if (PathState(LockPath) != FileState.Regular)
+            if (PathState(LockPath) != FileState.Regular || lease.Length != 0)
             {
                 lease.Dispose();
                 lease = null;

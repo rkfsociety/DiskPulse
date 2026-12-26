@@ -5,12 +5,13 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Cleaner;
+using PCPulse.Contracts;
 
 namespace DiskPulse.PulseModule.Views;
 
 /// <summary>
 /// Explicit, cancellable read-only analysis of a selected local volume.
-/// No cleanup permission or persistent index is created by this view.
+/// Обычный анализ ничего не сохраняет. Индекс — отдельное подтверждаемое действие.
 /// </summary>
 public sealed class VolumeAnalysisView : UserControl
 {
@@ -23,11 +24,13 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
     private readonly StackPanel _results = new() { Spacing = 10 };
+    private readonly VolumeFileIndexPanel? _indexPanel;
     private CancellationTokenSource? _activeRead;
     private CancellationTokenSource? _activeScan;
     private bool _attached;
     private bool _disposed;
     private bool _updatingMounts;
+    private bool _reloadOnIndexIdle;
     private long _generation;
     private string? _preferredMount;
 
@@ -35,18 +38,22 @@ public sealed class VolumeAnalysisView : UserControl
     private static string L(string ru, string en) => Russian ? ru : en;
     public static string NavigationLabel => L("Анализ пространства", "Space analysis");
 
-    private sealed record MountChoice(string Path, string Label)
+    private sealed record MountChoice(string Path, string Label, VolumeInventoryEntry Volume)
     {
         public override string ToString() => Label;
     }
 
-    public VolumeAnalysisView() : this(null, null) { }
+    public VolumeAnalysisView() : this(null, null, null) { }
+
+    public VolumeAnalysisView(IPulseHostContext hostContext) : this(null, null, hostContext) { }
 
     /// <summary>
     /// An optional explicit choice supplied by the inventory view; it must
     /// be present in a fresh available-local-volume inventory before Start.
     /// </summary>
-    public VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount)
+    public VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount) : this(selectedVolume, selectedMount, null) { }
+
+    private VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount, IPulseHostContext? hostContext)
     {
         if (selectedVolume is not null && selectedMount is not null &&
             IsEligibleMount(selectedVolume, selectedMount, OperatingSystem.IsWindows()))
@@ -79,6 +86,50 @@ public sealed class VolumeAnalysisView : UserControl
         content.Children.Add(title);
         content.Children.Add(description);
         content.Children.Add(Card(selection));
+        if (OperatingSystem.IsWindows() && hostContext is not null)
+        {
+            // Каталог индекса создаётся только при явном подтверждённом построении.
+            // Чтение и очистка не создают новую папку и не запускают обход.
+            string dataDirectory = hostContext.ModuleDataDirectory;
+            string indexDirectory = Path.Combine(dataDirectory, "file-index");
+            _indexPanel = new VolumeFileIndexPanel(hostContext.Dialogs,
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    if (ct.IsCancellationRequested) return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Cancelled);
+                    if (!VolumeFileIndexService.TryPrepareDedicatedDirectory(dataDirectory, out var index) || index is null)
+                        return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Unavailable);
+                    return await index.BuildFromVolumeAsync(volume, mount, consentToPersistRelativePaths: true, cancellationToken: ct);
+                }, ct),
+                (volume, mount, query, offset, pageSize, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return new VolumeFileIndexSearchResult(folderState.Value, null, [], 0);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.SearchVolumeAsync(volume, mount, query, maxResults: pageSize, offset: offset, cancellationToken: ct);
+                }, ct),
+                ct => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return folderState == VolumeFileIndexStatus.Empty ?
+                            L("Сохранённого снимка нет.", "No saved snapshot.") :
+                            L("Каталог индекса недоступен.", "Index directory unavailable.");
+                    var result = await VolumeFileIndexService.FromDataDirectory(indexDirectory).ClearAsync(confirmed: true, cancellationToken: ct);
+                    return result.Status switch
+                    {
+                        VolumeFileIndexStatus.Cleared => L("Сохранённый индекс удалён. Файлы пользователя не затронуты.", "Saved index cleared. User files unaffected."),
+                        VolumeFileIndexStatus.Empty => L("Сохранённого снимка нет.", "No saved snapshot."),
+                        VolumeFileIndexStatus.Busy => L("Индекс используется другим экземпляром.", "Index is busy in another instance."),
+                        VolumeFileIndexStatus.Cancelled => L("Операция отменена.", "Operation cancelled."),
+                        VolumeFileIndexStatus.ClearPartial => L("Индекс очищен частично; проверьте оставшиеся данные.", "Index was partially cleared; check remaining data."),
+                        VolumeFileIndexStatus.RecoveryRequired => L("Неизвестный файл сохранён и не удалён.", "An unknown file was preserved and not deleted."),
+                        _ => L("Не удалось полностью очистить индекс. Повторите проверку.", "Index could not be fully cleared. Check again.")
+                    };
+                }, ct));
+            _indexPanel.BusyChanged += OnIndexBusyChanged;
+            content.Children.Add(Card(_indexPanel));
+        }
         content.Children.Add(_results);
         Content = new ScrollViewer
         {
@@ -111,11 +162,14 @@ public sealed class VolumeAnalysisView : UserControl
             _attached = true;
             UpdateControls();
             // Inventory metadata only. File traversal starts exclusively on Click.
-            _ = ReloadVolumesAsync();
+            // Если старый индекс ещё заканчивает отмену, список томов обновим после неё.
+            _reloadOnIndexIdle = _indexPanel?.IsBusy == true;
+            if (!_reloadOnIndexIdle) _ = ReloadVolumesAsync();
         };
         DetachedFromVisualTree += (_, _) =>
         {
             _attached = false;
+            _reloadOnIndexIdle = false;
             _generation++;
             _activeRead?.Cancel();
             _activeScan?.Cancel();
@@ -133,8 +187,23 @@ public sealed class VolumeAnalysisView : UserControl
         _generation++;
         _activeRead?.Cancel();
         _activeScan?.Cancel();
+        _indexPanel?.DisposeResources();
         _results.Children.Clear();
         UpdateControls();
+    }
+
+    private static VolumeFileIndexStatus? ExistingIndexDirectory(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            return (attributes & FileAttributes.Directory) != 0 && (attributes & FileAttributes.ReparsePoint) == 0
+                ? null : VolumeFileIndexStatus.Unavailable;
+        }
+        catch (FileNotFoundException) { return VolumeFileIndexStatus.Empty; }
+        catch (DirectoryNotFoundException) { return VolumeFileIndexStatus.Empty; }
+        catch (IOException) { return VolumeFileIndexStatus.Unavailable; }
+        catch (UnauthorizedAccessException) { return VolumeFileIndexStatus.Unavailable; }
     }
 
     private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -176,7 +245,7 @@ public sealed class VolumeAnalysisView : UserControl
     }
 
     private MountChoice? Selected => _mounts.SelectedItem as MountChoice;
-    private bool Idle => _attached && !_disposed && _activeScan is null && _activeRead is null;
+    private bool Idle => _attached && !_disposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true;
 
     private void UpdateControls()
     {
@@ -186,6 +255,17 @@ public sealed class VolumeAnalysisView : UserControl
         _mounts.IsEnabled = idle;
         _cancel.IsEnabled = _attached && !_disposed && _activeScan is { IsCancellationRequested: false };
         _progress.IsVisible = _attached && !_disposed && _activeScan is not null;
+        _indexPanel?.BindSelection(Selected?.Volume, Selected?.Path, idle);
+    }
+
+    private void OnIndexBusyChanged()
+    {
+        UpdateControls();
+        if (_reloadOnIndexIdle && Idle)
+        {
+            _reloadOnIndexIdle = false;
+            _ = ReloadVolumesAsync();
+        }
     }
 
     private async Task ReloadVolumesAsync()
@@ -215,7 +295,7 @@ public sealed class VolumeAnalysisView : UserControl
             var choices = snapshot.Volumes.SelectMany(v => v.MountPaths
                 .Where(mount => IsEligibleMount(v, mount, windows))
                 .Select(mount => new MountChoice(Normalize(mount), string.IsNullOrWhiteSpace(v.Label)
-                    ? mount : $"{mount} · {v.Label}")))
+                    ? mount : $"{mount} · {v.Label}", v)))
                 .DistinctBy(choice => choice.Path, comparer).OrderBy(choice => choice.Path, comparer).ToArray();
             _updatingMounts = true;
             _mounts.ItemsSource = choices;

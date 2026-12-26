@@ -1,0 +1,307 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Input;
+using Avalonia.Media;
+using Cleaner;
+using PCPulse.Contracts;
+
+namespace DiskPulse.PulseModule.Views;
+
+/// <summary>
+/// Явно управляемый локальный снимок: без фонового сканирования, открытия путей
+/// и разрешений на очистку. Все операции начинаются кнопкой пользователя.
+/// </summary>
+internal sealed class VolumeFileIndexPanel : UserControl
+{
+    private const int PageSize = 100;
+    private readonly IPulseDialogService _dialogs;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
+    private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
+    private readonly Func<CancellationToken, Task<string>> _clear;
+    private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
+    private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
+    private readonly TextBlock _status = Note(""), _range = Note("");
+    private readonly StackPanel _rows = new() { Spacing = 5 };
+    private readonly ScrollViewer _scroll;
+    private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
+    private CancellationTokenSource? _active;
+    private VolumeInventoryEntry? _volume;
+    private string? _mount;
+    private VolumeFileIndexDescriptor? _descriptor;
+    private string _lastQuery = "";
+    private int _offset;
+    private long _total;
+    private bool _canOperate, _attached, _disposed;
+
+    public bool IsBusy => _active is not null;
+    public event Action? BusyChanged;
+
+    private static bool Russian => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+    private static string L(string ru, string en) => Russian ? ru : en;
+
+    public VolumeFileIndexPanel(IPulseDialogService dialogs,
+        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
+        Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
+        Func<CancellationToken, Task<string>> clear)
+    {
+        _dialogs = dialogs;
+        _save = save;
+        _search = search;
+        _clear = clear;
+        _build.Content = L("Создать / обновить снимок", "Create / refresh snapshot");
+        _find.Content = L("Найти в снимке", "Search snapshot");
+        _clearIndex.Content = L("Удалить сохранённый снимок", "Clear saved snapshot");
+        _cancel.Content = L("Отменить", "Cancel");
+        _previous.Content = L("Назад", "Previous");
+        _next.Content = L("Далее", "Next");
+        _query.Watermark = L("Имя файла или часть пути", "File name or part of path");
+        Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next })
+        {
+            b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
+            b.Margin = new Thickness(0, 0, 8, 4);
+        }
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var button in new[] { _build, _clearIndex, _cancel }) actions.Children.Add(button);
+        var queryBar = new StackPanel { Spacing = 5 };
+        queryBar.Children.Add(_query);
+        queryBar.Children.Add(_find);
+        var pages = new WrapPanel { Orientation = Orientation.Horizontal };
+        pages.Children.Add(_previous);
+        pages.Children.Add(_next);
+        var content = new StackPanel { Spacing = 7, Margin = new Thickness(8) };
+        content.Children.Add(Note(L(
+            "Снимок хранит только имена, относительные пути и логические размеры локально на этом ПК. Один сохранённый том, до 250 тыс. записей и 64 МиБ. Без автообновления. Обычный анализ ничего не сохраняет.",
+            "The snapshot stores only names, relative paths and logical lengths locally on this PC. One retained volume, up to 250,000 records and 64 MiB. No automatic updates. Normal analysis does not save it.")));
+        content.Children.Add(actions);
+        content.Children.Add(_progress);
+        content.Children.Add(_status);
+        content.Children.Add(queryBar);
+        content.Children.Add(_range);
+        content.Children.Add(pages);
+        _scroll = new ScrollViewer
+        {
+            MaxHeight = 440, Content = _rows,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        content.Children.Add(_scroll);
+        Content = new Expander
+        {
+            Header = L("Локальный файловый индекс", "Local file index"),
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = content
+        };
+        _build.Click += (_, _) => _ = CreateSnapshotAsync();
+        _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
+        _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
+        _previous.Click += (_, _) => _ = SearchAsync(Math.Max(0, _offset - PageSize), _lastQuery, _descriptor);
+        _next.Click += (_, _) => _ = SearchAsync(_offset + PageSize, _lastQuery, _descriptor);
+        _cancel.Click += (_, _) => { _active?.Cancel(); UpdateControls(); };
+        _query.TextChanged += (_, _) => UpdateControls();
+        _query.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter || !CanSelect) return;
+            e.Handled = true;
+            _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
+        };
+        AttachedToVisualTree += (_, _) => { _attached = true; UpdateControls(); };
+        DetachedFromVisualTree += (_, _) => { _attached = false; _active?.Cancel(); ResetResults(); _status.Text = ""; UpdateControls(); };
+        UpdateControls();
+    }
+
+    /// <summary>Привязка только к точному подтверждённому выбору из инвентаризации, не к букве из произвольного ввода.</summary>
+    public void BindSelection(VolumeInventoryEntry? volume, string? mount, bool canOperate)
+    {
+        bool changed = !string.Equals(_volume?.LogicalId, volume?.LogicalId, StringComparison.OrdinalIgnoreCase) ||
+                       !string.Equals(_mount, mount, StringComparison.OrdinalIgnoreCase);
+        _volume = volume;
+        _mount = mount;
+        _canOperate = canOperate;
+        if (changed)
+        {
+            _active?.Cancel();
+            ResetResults();
+            _status.Text = L("Снимок не открыт. Поиск выполняется только по кнопке.", "Snapshot is not open. Search starts only on request.");
+        }
+        UpdateControls();
+    }
+
+    public void DisposeResources()
+    {
+        _disposed = true;
+        _active?.Cancel();
+        ResetResults();
+        UpdateControls();
+    }
+
+    private bool Ready => _attached && !_disposed && _canOperate && !IsBusy;
+    private bool CanSelect => Ready && _volume is not null && _mount is not null &&
+        VolumeCapacityHistoryService.TryGetVolumeKey(_volume, out _);
+
+    private void UpdateControls()
+    {
+        _build.IsEnabled = CanSelect;
+        _find.IsEnabled = CanSelect;
+        _query.IsEnabled = CanSelect;
+        _clearIndex.IsEnabled = Ready;
+        _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
+        _progress.IsVisible = IsBusy && _attached && !_disposed;
+        bool sameQuery = _descriptor is not null && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal);
+        _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
+        _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
+    }
+
+    private CancellationTokenSource Begin()
+    {
+        var cts = new CancellationTokenSource();
+        _active = cts;
+        UpdateControls();
+        BusyChanged?.Invoke();
+        return cts;
+    }
+
+    private bool CanPublish(CancellationTokenSource cts) =>
+        _attached && !_disposed && ReferenceEquals(_active, cts) && !cts.IsCancellationRequested;
+
+    private void End(CancellationTokenSource cts)
+    {
+        if (ReferenceEquals(_active, cts))
+        {
+            if (_attached && !_disposed && cts.IsCancellationRequested)
+                _status.Text = L("Операция отменена. Для проверки снимка снова нажмите поиск.", "Operation cancelled. Search again to check the snapshot.");
+            _active = null;
+        }
+        cts.Dispose();
+        UpdateControls();
+        BusyChanged?.Invoke();
+    }
+
+    private void ResetResults()
+    {
+        _descriptor = null;
+        _offset = 0;
+        _total = 0;
+        _rows.Children.Clear();
+        _scroll.Offset = default;
+        _range.Text = "";
+    }
+
+    private async Task CreateSnapshotAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            bool yes = await _dialogs.ConfirmAsync(L("Сохранить локальный снимок", "Save local snapshot"),
+                L("Имена и относительные пути выбранного тома будут записаны локально. Новый готовый снимок заменит предыдущий, даже если он от другого тома. Файлы пользователя не удаляются. Продолжить?",
+                  "Names and relative paths from the selected volume will be saved locally. A new finished snapshot replaces the previous one, even for another volume. User files are not deleted. Continue?"),
+                L("Создать снимок", "Create snapshot"), L("Отмена", "Cancel"), ct: cts.Token);
+            if (!yes || !CanPublish(cts)) return;
+            ResetResults();
+            _status.Text = L("Идёт ограниченный обход и запись снимка…", "Scanning within limits and writing the snapshot…");
+            var result = await _save(volume, mount, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = result.Snapshot is { } snapshot ?
+                StatusText(result.Status) + " · " + Describe(snapshot) : StatusText(result.Status);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task SearchAsync(int offset, string query, VolumeFileIndexDescriptor? expected)
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка сохранённого снимка и поиск…", "Validating and searching saved snapshot…");
+            var result = await _search(volume, mount, query, offset, PageSize, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot || result.Offset != offset) return;
+            if (expected is not null && expected != snapshot)
+            {
+                _status.Text = L("Снимок изменился. Запустите поиск заново.", "The snapshot changed. Run a new search.");
+                return;
+            }
+            _descriptor = snapshot;
+            _lastQuery = query;
+            _offset = offset;
+            _total = result.TotalMatches;
+            _status.Text += " · " + Describe(snapshot);
+            long start = result.Matches.Count == 0 ? 0 : (long)offset + 1;
+            long end = result.Matches.Count == 0 ? 0 : (long)offset + result.Matches.Count;
+            _range.Text = L($"Совпадения {start:N0}–{end:N0} из {_total:N0}", $"Matches {start:N0}–{end:N0} of {_total:N0}");
+            foreach (var item in result.Matches)
+            {
+                var row = new StackPanel { Spacing = 2 };
+                row.Children.Add(new TextBlock { Text = item.RelativePath, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.SemiBold });
+                row.Children.Add(Note(item.Kind == VolumeTraversalEntryKind.Directory ? L("Папка · размер не суммируется", "Folder · size not aggregated") :
+                    item.LogicalBytes is long bytes ? $"{bytes:N0} {L("Б логически", "logical B")}" : L("Размер неизвестен", "Size unknown")));
+                _rows.Children.Add(new Border { Child = row, Padding = new Thickness(6), CornerRadius = new CornerRadius(5),
+                    Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)) });
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task ClearSnapshotAsync()
+    {
+        if (!Ready) return;
+        var cts = Begin();
+        try
+        {
+            bool yes = await _dialogs.ConfirmAsync(L("Удалить локальный снимок", "Clear local snapshot"),
+                L("Будут удалены только сохранённый индекс DiskPulse и его временный файл, не файлы на томах. Это нельзя отменить.",
+                  "Only the DiskPulse saved index and its temporary file will be removed, not files on volumes. This cannot be undone."),
+                L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), isDestructive: true, ct: cts.Token);
+            if (!yes || !CanPublish(cts)) return;
+            ResetResults();
+            var message = await _clear(cts.Token);
+            if (CanPublish(cts)) _status.Text = message;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private static string Describe(VolumeFileIndexDescriptor snapshot) =>
+        L($"{snapshot.Records:N0} записей · {snapshot.SavedAtUtc.ToLocalTime():g}", $"{snapshot.Records:N0} entries · {snapshot.SavedAtUtc.ToLocalTime():g}") +
+        (snapshot.SkippedExcludedDirectories is long skipped && skipped > 0
+            ? L($" · исключено служебных папок: {skipped:N0}", $" · skipped internal folders: {skipped:N0}") : "") +
+        (snapshot.EndReason switch
+        {
+            VolumeTraversalEndReason.EntryLimit => L(" · лимит записей обхода", " · traversal entry limit"),
+            VolumeTraversalEndReason.TimeLimit => L(" · лимит времени", " · time limit"),
+            _ => ""
+        });
+
+    private static string StatusText(VolumeFileIndexStatus status) => status switch
+    {
+        VolumeFileIndexStatus.SavedComplete => L("Снимок сохранён.", "Snapshot saved."),
+        VolumeFileIndexStatus.SavedPartial => L("Сохранён неполный снимок. Некоторые пути не были охвачены.", "Partial snapshot saved. Some paths were not covered."),
+        VolumeFileIndexStatus.AvailableComplete => L("Сохранённый снимок доступен.", "Saved snapshot available."),
+        VolumeFileIndexStatus.AvailablePartial => L("Доступен неполный снимок.", "Partial snapshot available."),
+        VolumeFileIndexStatus.Empty => L("Сохранённого снимка нет.", "No saved snapshot."),
+        VolumeFileIndexStatus.IdentityUnavailable => L("Не удалось подтвердить точный том.", "Exact volume could not be verified."),
+        VolumeFileIndexStatus.VolumeMismatch => L("Снимок относится к другому тому или том изменился.", "Snapshot belongs to another volume or volume changed."),
+        VolumeFileIndexStatus.LimitReached => L("Лимит хранения достигнут. Старый снимок не заменён.", "Storage limit reached. Previous snapshot retained."),
+        VolumeFileIndexStatus.Cancelled => L("Операция отменена.", "Operation cancelled."),
+        VolumeFileIndexStatus.Busy => L("Индекс или анализ выполняется в другом экземпляре.", "Index or analysis is busy in another instance."),
+        VolumeFileIndexStatus.RecoveryRequired => L("Найден незавершённый или неизвестный файл снимка. Очистка удаляет только распознанные файлы индекса.", "An unfinished or unknown snapshot file exists. Clearing only removes recognized index files."),
+        VolumeFileIndexStatus.Corrupt => L("Снимок повреждён. Данные не показаны.", "Snapshot is corrupt. No data displayed."),
+        _ => L("Сведения недоступны. Сохранённые данные не считаются актуальными.", "Data unavailable. Saved data is not assumed current.")
+    };
+
+    private static TextBlock Note(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+}

@@ -269,6 +269,119 @@ public sealed class VolumeFileIndexServiceTests : IDisposable
         Assert.Equal("Folder/файл.txt", path);
     }
 
+    [Fact]
+    public async Task SearchPageReturnsStableBoundedOffsetsAndExactMatchCount()
+    {
+        await Save(Enumerable.Range(0, 7).Select(n => FileRow($"item-{n}.bin", n)).ToArray());
+        var first = await Service.SearchPageAsync(Entry(), Mount, Inventory, ".bin", 3, 0);
+        var next = await Service.SearchPageAsync(Entry(), Mount, Inventory, ".bin", 3, 3);
+        var last = await Service.SearchPageAsync(Entry(), Mount, Inventory, ".bin", 3, 6);
+        var beyond = await Service.SearchPageAsync(Entry(), Mount, Inventory, ".bin", 3, 7);
+        Assert.Equal(new[] { "item-0.bin", "item-1.bin", "item-2.bin" }, first.Matches.Select(x => x.RelativePath));
+        Assert.Equal(new[] { "item-3.bin", "item-4.bin", "item-5.bin" }, next.Matches.Select(x => x.RelativePath));
+        Assert.Equal("item-6.bin", Assert.Single(last.Matches).RelativePath);
+        Assert.Equal(7L, beyond.TotalMatches);
+        Assert.Empty(beyond.Matches);
+        Assert.True(next.MoreMatches);
+        Assert.False(last.MoreMatches);
+        Assert.False(beyond.MoreMatches);
+        Assert.Equal(3L, next.Offset);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+        { _ = Service.SearchPageAsync(Entry(), Mount, Inventory, "", 3, -1); });
+    }
+
+    [Fact]
+    public async Task ExclusionCountIsPersistedAsPartialAndLegacyV1StillReads()
+    {
+        var row = FileRow("public.txt", 1);
+        var written = await Service.SaveAsync(Entry(), Mount, Inventory, async (consume, token) =>
+        {
+            await consume(row, token);
+            return Summary([row]) with { ExaminedEntries = 2, SkippedExcludedDirectories = 1 };
+        });
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, written.Status);
+        Assert.Equal<long?>(1L, written.Snapshot!.SkippedExcludedDirectories);
+        var searched = await Search();
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, searched.Status);
+        Assert.Equal<long?>(1L, searched.Snapshot!.SkippedExcludedDirectories);
+
+        // Manufacture the previous v1 framing from the same synthetic snapshot:
+        // remove the new 8-byte count immediately before timestamp+digest.
+        var v2 = File.ReadAllBytes(Primary);
+        int start = v2.Length - 48;
+        byte[] v1Body = v2[..start].Concat(v2[(start + 8)..^32]).ToArray();
+        "DPFI0001"u8.CopyTo(v1Body);
+        File.WriteAllBytes(Primary, v1Body.Concat(System.Security.Cryptography.SHA256.HashData(v1Body)).ToArray());
+        var legacy = await Search();
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, legacy.Status);
+        Assert.Null(legacy.Snapshot!.SkippedExcludedDirectories);
+        Assert.Equal("public.txt", Assert.Single(legacy.Matches).RelativePath);
+    }
+
+    [Fact]
+    public void PlanUsesVerifiedVolumeKeyNotDriveLetterForDirectoryExclusion()
+    {
+        var alias = Entry() with { MountPaths = [@"C:\", @"D:\"] };
+        var snapshot = new VolumeInventorySnapshot(DateTimeOffset.Now, [alias], true);
+        Assert.True(VolumeFileIndexService.TryPlan(alias, @"C:\", @"D:\Long Name\file-index",
+            snapshot, out var plan));
+        Assert.Equal(@"C:\Long Name\file-index", plan!.ExcludedDirectory);
+        Assert.Equal(plan.SelectedKey, plan.DataKey);
+
+        var distinct = new VolumeInventorySnapshot(DateTimeOffset.Now,
+            [Entry(), Entry(VolumeB, @"D:\")], true);
+        Assert.True(VolumeFileIndexService.TryPlan(Entry(), Mount, @"D:\Data\file-index",
+            distinct, out var other));
+        Assert.Null(other!.ExcludedDirectory);
+        Assert.NotEqual(other.SelectedKey, other.DataKey);
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(), @"C:\Folder", @"D:\Data\file-index",
+            distinct, out _));
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(), Mount, @"D:\", distinct, out _));
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(), Mount, @"E:\Data\file-index", distinct, out _));
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(VolumeB), Mount, @"D:\Data\file-index", distinct, out _));
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(), Mount, @"D:\Data\file-index",
+            distinct with { Complete = false }, out _));
+        Assert.False(VolumeFileIndexService.TryPlan(Entry(), Mount, @"D:\Data\file-index",
+            new(DateTimeOffset.Now, [Entry(), Entry(VolumeB, @"D:\"), Entry(VolumeA, @"D:\")], true), out _));
+    }
+
+    [Fact]
+    public async Task NoOptInDoesNotTouchStorageOrStartRealTraversal()
+    {
+        var denied = await Service.BuildFromVolumeAsync(Entry(), Mount, consentToPersistRelativePaths: false);
+        Assert.Equal(VolumeFileIndexStatus.ConsentRequired, denied.Status);
+        Assert.Empty(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public async Task ConfirmedClearOnlyRemovesRecognizableDedicatedFilesAndLeavesForeignFiles()
+    {
+        string dedicated = Path.Combine(_directory, "file-index");
+        Directory.CreateDirectory(dedicated);
+        var service = VolumeFileIndexService.FromDataDirectory(dedicated);
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await service.SaveAsync(
+            Entry(), Mount, Inventory, Producer([FileRow("synthetic", 1)]))).Status);
+        string primary = Path.Combine(dedicated, "volume-file-index.v1");
+        string pending = primary + ".pending";
+        string sentinel = Path.Combine(dedicated, "user.txt");
+        File.WriteAllText(sentinel, "not part of the index");
+        Assert.Equal(VolumeFileIndexStatus.ConsentRequired, (await service.ClearAsync(false)).Status);
+        Assert.True(File.Exists(primary));
+
+        File.WriteAllBytes(pending, [1, 2, 3]);
+        Assert.Equal(VolumeFileIndexStatus.RecoveryRequired, (await service.ClearAsync(true)).Status);
+        Assert.True(File.Exists(primary));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(pending));
+
+        File.Copy(primary, pending, overwrite: true);
+        Assert.Equal(VolumeFileIndexStatus.Cleared, (await service.ClearAsync(true)).Status);
+        Assert.False(File.Exists(primary));
+        Assert.False(File.Exists(pending));
+        Assert.Equal("not part of the index", File.ReadAllText(sentinel));
+        Assert.True(File.Exists(primary + ".lock"));
+        Assert.Equal(VolumeFileIndexStatus.Empty, (await service.ClearAsync(true)).Status);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);

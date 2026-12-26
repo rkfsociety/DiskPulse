@@ -98,6 +98,39 @@ public sealed class VolumeAnalysisViewContractTests
     }
 
     [Fact]
+    public void PersistentIndex_RequiresSeparateConfirmedUserActionAndLocalHostPath()
+    {
+        string source = Source();
+        Assert.Contains("Path.Combine(dataDirectory, \"file-index\")", source);
+        Assert.Contains("OperatingSystem.IsWindows() && hostContext is not null", source);
+        Assert.Contains("consentToPersistRelativePaths: true", source);
+        Assert.Contains("ClearAsync(confirmed: true", source);
+        Assert.Contains("_indexPanel?.IsBusy != true", source);
+        Assert.Contains("_indexPanel?.DisposeResources()", source);
+        DirectoryInfo? root = new(AppContext.BaseDirectory);
+        while (root is not null && !System.IO.File.Exists(Path.Combine(root.FullName, "DiskPulse.sln")))
+            root = root.Parent;
+        Assert.NotNull(root);
+        string panel = System.IO.File.ReadAllText(Path.Combine(root!.FullName, "src", "DiskPulse.PulseModule", "Views", "VolumeFileIndexPanel.cs"));
+        Assert.Contains("_build.Click += (_, _) => _ = CreateSnapshotAsync()", panel);
+        Assert.Contains("_find.Click += (_, _) => _ = SearchAsync(0", panel);
+        Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
+        Assert.Contains("if (!yes || !CanPublish(cts)) return;", panel);
+        Assert.Contains("isDestructive: true", panel);
+        Assert.Contains("expected != snapshot", panel);
+        Assert.Contains("result.Offset != offset", panel);
+        Assert.Contains("DetachedFromVisualTree", panel);
+        Assert.DoesNotContain("Process.Start(", panel);
+        Assert.DoesNotContain("File.Delete(", panel);
+        Assert.DoesNotContain("HttpClient", panel);
+        string integration = System.IO.File.ReadAllText(Path.Combine(root!.FullName, "src", "DiskPulse.Core", "Services", "VolumeFileIndexIntegration.cs"));
+        Assert.Contains("StandaloneInstanceLease.InstanceName + \".VolumeAnalysis\"", integration);
+        Assert.Contains("cancellationToken).GetAwaiter().GetResult()", integration);
+        Assert.Contains("consentToPersistRelativePaths", integration);
+        Assert.Contains("ScanExcludingDirectoryAsync", integration);
+    }
+
+    [Fact]
     public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
     {
         string source = Source();

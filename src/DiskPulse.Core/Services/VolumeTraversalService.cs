@@ -45,10 +45,12 @@ public sealed record VolumeTraversalSummary(
     DateTimeOffset FinishedAtUtc)
 {
     public long? AllocatedBytes => null;
+    /// <summary>Entries deliberately omitted at the configured directory boundary, before reading attributes or children.</summary>
+    public long SkippedExcludedDirectories { get; init; }
     public bool HasCompleteCoverage =>
         EndReason == VolumeTraversalEndReason.Exhausted &&
         SkippedLinksOrOffline == 0 && SkippedMounts == 0 &&
-        UnavailableEntries == 0 && DepthLimitSkips == 0 && !LogicalSizeOverflow;
+        UnavailableEntries == 0 && DepthLimitSkips == 0 && SkippedExcludedDirectories == 0 && !LogicalSizeOverflow;
 }
 
 internal interface IVolumeTraversalSource
@@ -89,12 +91,35 @@ public sealed class VolumeTraversalService
         string volumeRoot,
         Func<VolumeTraversalEntry, CancellationToken, ValueTask> consume,
         VolumeTraversalLimits? limits = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ScanCoreAsync(volumeRoot, null, consume, limits, cancellationToken);
+
+    // Used only by the explicitly opted-in persistent index. Ordinary ScanAsync
+    // remains unchanged and receives no excluded directory.
+    internal Task<VolumeTraversalSummary> ScanExcludingDirectoryAsync(
+        string volumeRoot, string? excludedDirectory,
+        Func<VolumeTraversalEntry, CancellationToken, ValueTask> consume,
+        VolumeTraversalLimits? limits = null, CancellationToken cancellationToken = default) =>
+        ScanCoreAsync(volumeRoot, excludedDirectory, consume, limits, cancellationToken);
+
+    private Task<VolumeTraversalSummary> ScanCoreAsync(
+        string volumeRoot, string? excludedDirectory,
+        Func<VolumeTraversalEntry, CancellationToken, ValueTask> consume,
+        VolumeTraversalLimits? limits, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(consume);
         if (string.IsNullOrWhiteSpace(volumeRoot) || !Path.IsPathFullyQualified(volumeRoot))
             throw new ArgumentException("An absolute local volume root is required.", nameof(volumeRoot));
         string root = Normalize(volumeRoot);
+        string? exclusion = null;
+        if (excludedDirectory != null)
+        {
+            if (!Path.IsPathFullyQualified(excludedDirectory))
+                throw new ArgumentException("The excluded directory must be absolute.", nameof(excludedDirectory));
+            exclusion = Normalize(excludedDirectory);
+            if (PathComparer.Equals(root, exclusion) || !IsAtOrBelow(root, exclusion))
+                throw new ArgumentException("The excluded directory must be strictly below the selected root.", nameof(excludedDirectory));
+        }
         limits ??= new VolumeTraversalLimits();
         TimeSpan duration = limits.TimeLimit ?? TimeSpan.FromMinutes(10);
         if (limits.MaxEntries is < 1 or > 5_000_000 ||
@@ -102,25 +127,26 @@ public sealed class VolumeTraversalService
             duration <= TimeSpan.Zero || duration > TimeSpan.FromMinutes(30))
             throw new ArgumentOutOfRangeException(nameof(limits), "Traversal limits are outside the supported range.");
 
-        return Task.Run(() => WalkAsync(root, consume, limits, duration, cancellationToken), cancellationToken);
+        return Task.Run(() => WalkAsync(root, exclusion, consume, limits, duration, cancellationToken), cancellationToken);
     }
 
     private sealed record Frame(string Directory, int Depth, IEnumerator<string> Enumerator);
 
     private async Task<VolumeTraversalSummary> WalkAsync(
-        string root, Func<VolumeTraversalEntry, CancellationToken, ValueTask> consume,
+        string root, string? excludedDirectory, Func<VolumeTraversalEntry, CancellationToken, ValueTask> consume,
         VolumeTraversalLimits limits, TimeSpan duration, CancellationToken cancellationToken)
     {
         var started = DateTimeOffset.UtcNow;
         var clock = Stopwatch.StartNew();
         var frames = new Stack<Frame>();
         long examined = 0, files = 0, directories = 0, logical = 0;
-        long links = 0, mounts = 0, unavailable = 0, depthSkips = 0;
+        long links = 0, mounts = 0, unavailable = 0, depthSkips = 0, exclusions = 0;
         bool overflow = false;
         VolumeTraversalEndReason end = VolumeTraversalEndReason.Exhausted;
 
         VolumeTraversalSummary Summary() => new(end, examined, files, directories, logical,
-            links, mounts, unavailable, depthSkips, overflow, started, DateTimeOffset.UtcNow);
+            links, mounts, unavailable, depthSkips, overflow, started, DateTimeOffset.UtcNow)
+            { SkippedExcludedDirectories = exclusions };
 
         bool TryAttributes(string path, out FileAttributes attributes)
         {
@@ -250,6 +276,14 @@ public sealed class VolumeTraversalService
                     unavailable++;
                     continue;
                 }
+                // Skip the complete approved exclusion boundary before even probing
+                // attributes, metadata, or opening its child enumerator. The parent
+                // directory necessarily reports the excluded name as one child.
+                if (excludedDirectory != null && IsAtOrBelow(excludedDirectory, path))
+                {
+                    exclusions++;
+                    continue;
+                }
                 if (nestedMounts.Contains(path))
                 {
                     mounts++;
@@ -327,6 +361,13 @@ public sealed class VolumeTraversalService
         {
             while (frames.Count > 0) Pop();
         }
+    }
+
+    private static bool IsAtOrBelow(string root, string path)
+    {
+        if (PathComparer.Equals(root, path)) return true;
+        string prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, PathComparison);
     }
 
     private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));

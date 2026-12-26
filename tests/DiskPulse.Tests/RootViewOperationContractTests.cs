@@ -100,7 +100,7 @@ public sealed class RootViewOperationContractTests
         var source = Source("DiskPulseRootView.axaml.cs");
         Assert.Contains("HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton", source);
         var navigation = Section(source, "private void VolumeAnalysisNavigation_Click", "private void ProgramsNavigation_Click");
-        Assert.Contains("_analysisView ??= new VolumeAnalysisView();", navigation);
+        Assert.Contains("_analysisView ??= new VolumeAnalysisView(_hostContext);", navigation);
         Assert.Contains("ShowSubView(_analysisView);", navigation);
         Assert.Contains("_analysisView?.DisposeResources();", source);
         Assert.DoesNotContain("_scanService", navigation);

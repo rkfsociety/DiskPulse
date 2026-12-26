@@ -16,6 +16,8 @@ public sealed class VolumeTraversalServiceTests
         public HashSet<string> DeniedDirectories { get; } = new();
         public HashSet<string> DisappearingFiles { get; } = new();
         public List<string> Opened { get; } = new();
+        public List<string> AttributesRead { get; } = new();
+        public List<string> MetadataRead { get; } = new();
         public int Enumerated { get; private set; }
         public int ActiveEnumerators { get; private set; }
         public int PeakEnumerators { get; private set; }
@@ -43,8 +45,11 @@ public sealed class VolumeTraversalServiceTests
         public IReadOnlySet<string>? GetNestedMounts(string volumeRoot) =>
             Available && volumeRoot == Root ? Mounts : null;
 
-        public FileAttributes GetAttributes(string path) =>
-            _attributes.TryGetValue(path, out var value) ? value : throw new FileNotFoundException();
+        public FileAttributes GetAttributes(string path)
+        {
+            AttributesRead.Add(path);
+            return _attributes.TryGetValue(path, out var value) ? value : throw new FileNotFoundException();
+        }
 
         public IEnumerable<string> EnumerateChildren(string directory)
         {
@@ -65,6 +70,7 @@ public sealed class VolumeTraversalServiceTests
 
         public (long Length, DateTimeOffset? LastWriteUtc)? ReadFileMetadata(string path)
         {
+            MetadataRead.Add(path);
             if (DisappearingFiles.Contains(path))
             {
                 _attributes.Remove(path);
@@ -76,6 +82,52 @@ public sealed class VolumeTraversalServiceTests
 
     private static Func<VolumeTraversalEntry, CancellationToken, ValueTask> Collect(List<VolumeTraversalEntry> entries) =>
         (entry, _) => { entries.Add(entry); return ValueTask.CompletedTask; };
+
+    [Fact]
+    public async Task IndexExclusion_SkipsEntireDirectoryBeforeAttributesOrEnumerationWithoutPrefixFalsePositive()
+    {
+        var source = new FakeSource();
+        var parent = source.Add(source.Root, "app", FileAttributes.Directory);
+        var excluded = source.Add(parent, "file-index", FileAttributes.Directory);
+        var child = source.Add(excluded, "index.pending", FileAttributes.Normal, 50);
+        var sibling = source.Add(parent, "file-index-other", FileAttributes.Directory);
+        var allowed = source.Add(sibling, "real.txt", FileAttributes.Normal, 12);
+        var entries = new List<VolumeTraversalEntry>();
+        var service = new VolumeTraversalService(source);
+        var summary = await service.ScanExcludingDirectoryAsync(source.Root, excluded, Collect(entries));
+
+        Assert.Equal(VolumeTraversalEndReason.Exhausted, summary.EndReason);
+        Assert.Equal(1L, summary.SkippedExcludedDirectories);
+        Assert.False(summary.HasCompleteCoverage);
+        Assert.DoesNotContain(excluded, source.AttributesRead);
+        Assert.DoesNotContain(excluded, source.Opened);
+        Assert.DoesNotContain(child, source.AttributesRead);
+        Assert.DoesNotContain(child, source.MetadataRead);
+        Assert.Contains(allowed, source.MetadataRead);
+        Assert.Equal(12L, summary.LogicalBytesByName);
+        Assert.DoesNotContain(entries, entry => entry.RelativePath == Path.GetRelativePath(source.Root, excluded));
+        Assert.DoesNotContain(entries, entry => entry.RelativePath == Path.GetRelativePath(source.Root, child));
+
+        // Existing ordinary analysis remains unchanged with default API.
+        entries.Clear();
+        var ordinary = await service.ScanAsync(source.Root, Collect(entries));
+        Assert.Equal(0L, ordinary.SkippedExcludedDirectories);
+        Assert.True(ordinary.HasCompleteCoverage);
+        Assert.Contains(child, source.MetadataRead);
+        Assert.Equal(62L, ordinary.LogicalBytesByName);
+    }
+
+    [Fact]
+    public void IndexExclusion_RejectsRootAndOutsideBoundary()
+    {
+        var source = new FakeSource();
+        var service = new VolumeTraversalService(source);
+        Assert.Throws<ArgumentException>(() =>
+        { _ = service.ScanExcludingDirectoryAsync(source.Root, source.Root, (_, _) => ValueTask.CompletedTask); });
+        Assert.Throws<ArgumentException>(() =>
+        { _ = service.ScanExcludingDirectoryAsync(source.Root, source.Root + "-other", (_, _) => ValueTask.CompletedTask); });
+        Assert.Empty(source.Opened);
+    }
 
     [Fact]
     public void LinuxTraversal_SourceMustBeExplicitLocalBlockDevice()

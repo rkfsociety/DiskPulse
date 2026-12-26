@@ -434,7 +434,7 @@ public partial class DiskPulseRootView : UserControl
     {
         if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(VolumeAnalysisNavButton);
-        _analysisView ??= new VolumeAnalysisView();
+        _analysisView ??= new VolumeAnalysisView(_hostContext);
         ShowSubView(_analysisView);
     }
 
