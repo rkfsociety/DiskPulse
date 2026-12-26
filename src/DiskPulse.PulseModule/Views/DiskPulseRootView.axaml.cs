@@ -427,7 +427,7 @@ public partial class DiskPulseRootView : UserControl
     {
         if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(VolumeInventoryNavButton);
-        ShowSubView(new VolumeInventoryView());
+        ShowSubView(new VolumeInventoryView(_hostContext.ModuleDataDirectory));
     }
 
     private void VolumeAnalysisNavigation_Click(object? sender, RoutedEventArgs e)

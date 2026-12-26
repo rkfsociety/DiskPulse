@@ -75,7 +75,7 @@ public sealed class RootViewOperationContractTests
         var source = Source("DiskPulseRootView.axaml.cs");
         Assert.Contains("HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton, ProgramsNavButton", source);
         var navigation = Section(source, "private void VolumeInventoryNavigation_Click", "private void VolumeAnalysisNavigation_Click");
-        Assert.Contains("ShowSubView(new VolumeInventoryView());", navigation);
+        Assert.Contains("ShowSubView(new VolumeInventoryView(_hostContext.ModuleDataDirectory));", navigation);
         Assert.DoesNotContain("_selectedDrives =", navigation);
         Assert.DoesNotContain("_scanService", navigation);
     }
@@ -104,6 +104,19 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("ShowSubView(_analysisView);", navigation);
         Assert.Contains("_analysisView?.DisposeResources();", source);
         Assert.DoesNotContain("_scanService", navigation);
+    }
+
+    [Fact]
+    public void CapacityHistory_RecordsOnlyExplicitRefreshAndUsesHostDirectory()
+    {
+        var root = Source("DiskPulseRootView.axaml.cs");
+        Assert.Contains("new VolumeInventoryView(_hostContext.ModuleDataDirectory)", root);
+        var view = Source("VolumeInventoryView.cs");
+        Assert.Contains("_refresh.Click += (_, _) => _ = ReloadAsync(recordObservation: true)", view);
+        Assert.Contains("bool recordObservation = false", view);
+        Assert.Contains("recordObservation ? _history.Record(observed, now) : _history.Read(now)", view);
+        Assert.Contains("new VolumeCapacityHistoryView(volume, history)", view);
+        Assert.DoesNotContain("RecoverBackup(", view);
     }
 
     [Fact]

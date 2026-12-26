@@ -13,6 +13,7 @@ public sealed class VolumeInventoryView : UserControl
     private readonly VolumeInventoryService _service = new();
     private readonly WindowsVolumeDiskMappingService _mapping = new();
     private readonly LinuxVolumeDiskMappingService _linuxMapping = new();
+    private readonly VolumeCapacityHistoryService? _history;
     private readonly StackPanel _rows = new() { Spacing = 8 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
     private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
@@ -25,8 +26,12 @@ public sealed class VolumeInventoryView : UserControl
     private static string L(string ru, string en) => Russian ? ru : en;
     internal static string NavigationLabel => L("Накопители", "Drives");
 
-    public VolumeInventoryView()
+    public VolumeInventoryView() : this(null) { }
+
+    public VolumeInventoryView(string? dataDirectory)
     {
+        if (OperatingSystem.IsWindows() && !string.IsNullOrWhiteSpace(dataDirectory))
+            _history = VolumeCapacityHistoryService.FromDataDirectory(dataDirectory);
         _refresh.Content = L("Обновить список", "Refresh volumes");
         _refresh.Classes.Add("secondary-btn");
         var title = new TextBlock { Text = L("Все обнаруженные тома", "Detected volumes"), FontSize = 18, FontWeight = FontWeight.SemiBold };
@@ -39,6 +44,13 @@ public sealed class VolumeInventoryView : UserControl
         var content = new StackPanel { Spacing = 8, Margin = new Thickness(20) };
         content.Children.Add(title);
         content.Children.Add(description);
+        if (_history is not null)
+            content.Children.Add(new TextBlock
+            {
+                Text = L("Обновление списка сохраняет числовую историю томов Windows не чаще раза в час. Без имён файлов и путей.",
+                    "Refreshing the list records numerical Windows volume history at most once an hour. No file names or paths."),
+                TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+            });
         content.Children.Add(_refresh);
         content.Children.Add(_status);
         content.Children.Add(_rows);
@@ -48,7 +60,7 @@ public sealed class VolumeInventoryView : UserControl
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
         };
 
-        _refresh.Click += (_, _) => _ = ReloadAsync();
+        _refresh.Click += (_, _) => _ = ReloadAsync(recordObservation: true);
         AttachedToVisualTree += (_, _) =>
         {
             _attached = true;
@@ -62,7 +74,7 @@ public sealed class VolumeInventoryView : UserControl
         };
     }
 
-    private async Task ReloadAsync()
+    private async Task ReloadAsync(bool recordObservation = false)
     {
         if (!_attached || _activeRead is not null) return;
         _activeMappingRead?.Cancel();
@@ -75,10 +87,17 @@ public sealed class VolumeInventoryView : UserControl
         try
         {
             // The OS may take time on a disconnected device; never block Avalonia's UI thread.
-            var snapshot = await Task.Run(() => _service.Read(cts.Token), cts.Token);
+            var (snapshot, history) = await Task.Run(() =>
+            {
+                var observed = _service.Read(cts.Token);
+                cts.Token.ThrowIfCancellationRequested();
+                var now = DateTimeOffset.UtcNow;
+                var saved = _history is null ? null : recordObservation ? _history.Record(observed, now) : _history.Read(now);
+                return (observed, saved);
+            }, cts.Token);
             if (!_attached || cts.IsCancellationRequested) return;
             foreach (var volume in snapshot.Volumes)
-                _rows.Children.Add(Render(volume));
+                _rows.Children.Add(Render(volume, history));
             _status.Text = snapshot.Volumes.Count == 0
                 ? L("Доступных сведений о томах нет.", "No volume information is available.")
                 : L($"Найдено: {snapshot.Volumes.Count}. Проверено: {snapshot.ObservedAt:g}.",
@@ -104,7 +123,7 @@ public sealed class VolumeInventoryView : UserControl
         }
     }
 
-    private Control Render(VolumeInventoryEntry volume)
+    private Control Render(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? history)
     {
         var roots = volume.MountPaths.Count > 0
             ? string.Join(" · ", volume.MountPaths)
@@ -163,6 +182,8 @@ public sealed class VolumeInventoryView : UserControl
             row.Children.Add(button);
             row.Children.Add(detailText);
         }
+        if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out _))
+            row.Children.Add(new VolumeCapacityHistoryView(volume, history));
         return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
     }
 

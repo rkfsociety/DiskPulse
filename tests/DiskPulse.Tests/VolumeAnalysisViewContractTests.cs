@@ -55,6 +55,23 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("From overall top 100:", source);
     }
 
+    [Fact]
+    public void FilterTopFiles_CombinesFolderSearchAndStableSorting()
+    {
+        char separator = Path.DirectorySeparatorChar;
+        VolumeAnalysisFile[] items =
+        [
+            new($"data{separator}B.log", 10), new($"data{separator}a.LOG", 10),
+            new($"data{separator}small.log", 2), new($"database{separator}big.log", 99),
+            new($"data{separator}pic.png", 50)
+        ];
+        var result = VolumeAnalysisView.FilterTopFiles(items, "data", " .log ", 1);
+        Assert.Equal(new[] { $"data{separator}small.log", $"data{separator}B.log", $"data{separator}a.LOG" }, result.Select(item => item.RelativePath));
+        Assert.Equal(3, VolumeAnalysisView.FilterTopFiles(items, "data", ".log", 2).Count);
+        Assert.Single(VolumeAnalysisView.FilterTopFiles(items, "database", ".log", 0));
+        Assert.Empty(VolumeAnalysisView.FilterTopFiles(items, "data", "missing", 0));
+    }
+
     private static string Source()
     {
         DirectoryInfo? directory = new(AppContext.BaseDirectory);

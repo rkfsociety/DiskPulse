@@ -361,6 +361,37 @@ public sealed class VolumeAnalysisView : UserControl
         folders.Children.Add(Note(L("Только наблюдавшиеся потомки, не гарантированный полный размер.", "Observed descendants only, not a guaranteed complete size.")));
         folders.Children.Add(clearFilter);
 
+        var fileTitle = Heading(L("Крупнейшие файлы · до 100", "Largest files · up to 100"), 15);
+        var filterNote = Note("");
+        var search = new TextBox { Watermark = L("Поиск по пути в топ-100", "Search paths in top 100") };
+        Avalonia.Automation.AutomationProperties.SetName(search, L("Поиск файлов", "File search"));
+        var sort = new ComboBox
+        {
+            ItemsSource = new[] { L("Сначала крупные", "Largest first"), L("Сначала маленькие", "Smallest first"), L("По пути А–Я", "Path A–Z") },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        Avalonia.Automation.AutomationProperties.SetName(sort, L("Сортировка файлов", "File sort"));
+        var selectionSummary = Note("");
+        var fileItems = new StackPanel { Spacing = 6 };
+        files.Children.Add(fileTitle);
+        files.Children.Add(filterNote);
+        files.Children.Add(search);
+        files.Children.Add(sort);
+        files.Children.Add(selectionSummary);
+        files.Children.Add(fileItems);
+
+        void RefreshFiles()
+        {
+            fileItems.Children.Clear();
+            var matches = FilterTopFiles(result.LargestFiles, selectedFolder, search.Text, sort.SelectedIndex);
+            selectionSummary.Text = L($"Показано {matches.Count:N0} из {result.LargestFiles.Count:N0} наблюдавшихся файлов топа.",
+                $"Showing {matches.Count:N0} of {result.LargestFiles.Count:N0} files retained in the top list.");
+            foreach (var item in matches)
+                fileItems.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
+            if (matches.Count == 0)
+                fileItems.Children.Add(Note(L("Ничего не найдено в сохранённом топ-100.", "No matches in the retained top 100.")));
+        }
+
         void ApplyFolder(string? path)
         {
             selectedFolder = path;
@@ -369,22 +400,18 @@ public sealed class VolumeAnalysisView : UserControl
             foreach (var (folder, button) in folderButtons)
                 button.Classes.Set("active", string.Equals(folder, path, StringComparison.Ordinal));
             clearFilter.IsEnabled = path is not null;
-            files.Children.Clear();
-            files.Children.Add(Heading(path is null ? L("Крупнейшие файлы · до 100", "Largest files · up to 100")
-                : L($"Из общего топ-100: {path}", $"From overall top 100: {path}"), 15));
-            if (path is not null)
-            {
-                files.Children.Add(Note(L("Фильтр по верхней папке среди уже сохранённых 100 крупнейших файлов; это не полный список папки.",
-                    "Filter of the retained 100 largest files, not a complete folder listing.")));
-                if (!represented) files.Children.Add(Note(L("Выбранная папка не входит в ограниченную карту.", "The selected folder is outside the bounded map.")));
-            }
-            var matches = result.LargestFiles.Where(item => path is null || IsFileInTopFolder(item.RelativePath, path)).ToArray();
-            foreach (var item in matches)
-                files.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
-            if (matches.Length == 0)
-                files.Children.Add(Note(path is null ? L("Нет подтверждённых логических размеров.", "No confirmed logical lengths.")
-                    : L("В общем топ-100 нет файлов этой папки.", "No files from this folder in the overall top 100.")));
+            fileTitle.Text = path is null ? L("Крупнейшие файлы · до 100", "Largest files · up to 100")
+                : L($"Из общего топ-100: {path}", $"From overall top 100: {path}");
+            filterNote.Text = path is null
+                ? L("Поиск и сортировка только по наблюдавшемуся топу, не всему диску.", "Search and sort only retained top files, not the entire disk.")
+                : L("Фильтр по верхней папке среди уже сохранённых 100 крупнейших файлов; это не полный список папки.",
+                    "Filter of the retained 100 largest files, not a complete folder listing.");
+            if (path is not null && !represented)
+                filterNote.Text += " " + L("Выбранная папка не входит в ограниченную карту.", "The selected folder is outside the bounded map.");
+            RefreshFiles();
         }
+        search.TextChanged += (_, _) => RefreshFiles();
+        sort.SelectionChanged += (_, _) => RefreshFiles();
 
         foreach (var item in result.LargestDirectChildFolders)
         {
@@ -417,6 +444,21 @@ public sealed class VolumeAnalysisView : UserControl
         int separator = relative.IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         return separator > 0 && relative[..separator].Equals(folder.AsSpan(),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
+    /// <summary>Filter and sort the observed bounded list, never a full-disk search.</summary>
+    public static IReadOnlyList<VolumeAnalysisFile> FilterTopFiles(IEnumerable<VolumeAnalysisFile> files,
+        string? selectedFolder, string? query, int sortIndex)
+    {
+        string q = query?.Trim() ?? "";
+        var filtered = files.Where(item => (selectedFolder is null || IsFileInTopFolder(item.RelativePath, selectedFolder))
+            && (q.Length == 0 || item.RelativePath.Contains(q, StringComparison.OrdinalIgnoreCase)));
+        return (sortIndex switch
+        {
+            1 => filtered.OrderBy(item => item.LogicalBytesByName).ThenBy(item => item.RelativePath, StringComparer.Ordinal),
+            2 => filtered.OrderBy(item => item.RelativePath, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.RelativePath, StringComparer.Ordinal),
+            _ => filtered.OrderByDescending(item => item.LogicalBytesByName).ThenBy(item => item.RelativePath, StringComparer.Ordinal)
+        }).ToArray();
     }
 
     private static Control ResponsivePair(Control left, Control right)
