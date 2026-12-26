@@ -160,7 +160,14 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("result.RecursiveObservedLogicalBytes", panel);
         Assert.Contains("by path, not physical allocation", panel);
         Assert.Contains("partial data", panel);
-        Assert.Contains("BrowseVolumeAsync(volume, mount, folder", source);
+        Assert.Contains("BrowseVolumeWithChildFoldersAsync(volume, mount, folder", source);
+        Assert.Contains("result.ChildFolders.ToDictionary", panel);
+        Assert.Contains("AddIndexRow(item, snapshot, summary)", panel);
+        Assert.Contains("child.LogicalBytesByName is long logical", panel);
+        Assert.Contains("child.ObservedFiles?.ToString", panel);
+        Assert.Contains("childSummary?.Ambiguous != true", panel);
+        Assert.Contains("Observed descendants", panel);
+        Assert.Contains("VolumeFileIndexStatus.SnapshotChanged", panel);
         Assert.Contains("FindVolumeSizeCandidatesAsync(volume, mount", source);
         Assert.Contains("FindVolumeLargestFilesAsync(volume, mount", source);
         Assert.Contains("FindVolumeCategoriesAsync(volume, mount", source);

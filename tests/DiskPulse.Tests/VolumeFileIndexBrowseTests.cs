@@ -49,6 +49,141 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Service.BrowsePageAsync(Entry(), Mount, Inventory, folder, page, offset);
 
     [Fact]
+    public async Task ChildFolderSummariesAreBoundedToPageAndCountOnlyObservedDescendants()
+    {
+        // Большое синтетическое дерево; потомки могут предшествовать записи
+        // папки, поэтому проверяется полный второй проход, а не DFS-догадка.
+        var records = Enumerable.Range(0, 1000)
+            .SelectMany(n => new[] { FileRow($"Group{n:D4}/nested/item", n),
+                Dir($"Group{n:D4}"), Dir($"Group{n:D4}/nested"), FileRow($"Group{n:D4}/zero", 0) })
+            .Concat([Dir("Empty"), FileRow("Group0000ish/no", 9000L), FileRow("root", 1)])
+            .ToArray();
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save(records)).Status);
+        var first = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "", 3);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, first.Status);
+        Assert.Equal(1002L, first.TotalMatches);
+        Assert.Equal(3, first.ChildFolders.Count);
+        Assert.Equal(new[] { "Group0000", "Group0001", "Group0002" }, first.ChildFolders.Select(c => c.RelativePath));
+        Assert.All(first.ChildFolders, c =>
+        {
+            Assert.False(c.Ambiguous);
+            Assert.Equal<long?>(2L, c.ObservedFiles);
+            Assert.Equal<long?>(1L, c.ObservedDirectories);
+        });
+        Assert.Equal(new long?[] { 0, 1, 2 }, first.ChildFolders.Select(c => c.LogicalBytesByName));
+        var last = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "", 3, 1000);
+        var empty = Assert.Single(last.ChildFolders);
+        Assert.Equal("Empty", empty.RelativePath);
+        Assert.Equal<long?>(0L, empty.ObservedFiles);
+        Assert.Equal<long?>(0L, empty.ObservedDirectories);
+        Assert.Equal<long?>(0L, empty.LogicalBytesByName);
+        Assert.Equal(first.Snapshot, last.Snapshot);
+        var nested = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "group0001");
+        var child = Assert.Single(nested.ChildFolders);
+        Assert.Equal("Group0001/nested", child.RelativePath);
+        Assert.Equal<long?>(1L, child.ObservedFiles);
+        Assert.Equal<long?>(1L, child.LogicalBytesByName);
+    }
+
+    [Fact]
+    public async Task ChildFolderSummariesPreserveAmbiguityOverflowAndPartialStatus()
+    {
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, (await Save([
+            Dir("A"), FileRow("A/one", 1), Dir("a"), FileRow("a/two", 2),
+            Dir("Mixed"), FileRow("Mixed", 5), Dir("Spelling"), FileRow("spelling/child", 6),
+            Dir("Huge"), FileRow("Huge/one", long.MaxValue), FileRow("Huge/two", 1),
+            Dir("Empty")
+        ])).Status);
+        var result = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "");
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, result.Status);
+        Assert.False(result.Snapshot!.Complete);
+        var byPath = result.ChildFolders.ToDictionary(c => c.RelativePath, StringComparer.Ordinal);
+        foreach (var name in new[] { "A", "a", "Mixed", "Spelling" })
+        {
+            var c = byPath[name];
+            Assert.True(c.Ambiguous);
+            Assert.Null(c.ObservedFiles);
+            Assert.Null(c.ObservedDirectories);
+            Assert.Null(c.LogicalBytesByName);
+        }
+        Assert.False(byPath["Huge"].Ambiguous);
+        Assert.Equal<long?>(2L, byPath["Huge"].ObservedFiles);
+        Assert.Null(byPath["Huge"].LogicalBytesByName);
+        Assert.Equal<long?>(0L, byPath["Empty"].LogicalBytesByName);
+        // Коллизия имени с папкой ДРУГОЙ страницы всё равно выявляется.
+        var lone = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "", 1);
+        Assert.True(Assert.Single(lone.ChildFolders).Ambiguous);
+    }
+
+    [Fact]
+    public async Task ChildFolderSummariesNeverMergeTwoSnapshotsOrLeakAfterCorruptSecondPass()
+    {
+        await Save([Dir("A"), FileRow("A/old", 1)]);
+        var old = File.ReadAllBytes(Primary);
+        await Save([Dir("A"), FileRow("A/new", 42)]);
+        var replacement = File.ReadAllBytes(Primary);
+        File.WriteAllBytes(Primary, old);
+        int reads = 0;
+        var changed = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, token =>
+        {
+            if (++reads == 3) File.WriteAllBytes(Primary, replacement);
+            return Inventory(token);
+        }, "");
+        Assert.Equal(4, reads);
+        Assert.Equal(VolumeFileIndexStatus.SnapshotChanged, changed.Status);
+        Assert.Null(changed.Snapshot);
+        Assert.Empty(changed.Entries);
+        Assert.Empty(changed.ChildFolders);
+        Assert.Null(changed.RecursiveObservedLogicalBytes);
+
+        File.WriteAllBytes(Primary, old);
+        var corrupt = old.ToArray();
+        corrupt[^1] ^= 0xFF;
+        reads = 0;
+        var damaged = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, token =>
+        {
+            if (++reads == 3) File.WriteAllBytes(Primary, corrupt);
+            return Inventory(token);
+        }, "");
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, damaged.Status);
+        Assert.Null(damaged.Snapshot);
+        Assert.Empty(damaged.Entries);
+        Assert.Empty(damaged.ChildFolders);
+    }
+
+    [Fact]
+    public async Task ChildFolderSummariesDiscardFirstPageIfSecondPassIsCancelledOrVolumeChanged()
+    {
+        await Save([Dir("A"), FileRow("A/old", 1)]);
+        using var cts = new CancellationTokenSource();
+        int reads = 0;
+        var cancelled = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, token =>
+        {
+            if (++reads == 3) cts.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Inventory(token);
+        }, "", cancellationToken: cts.Token);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Null(cancelled.Snapshot);
+        Assert.Empty(cancelled.Entries);
+        Assert.Empty(cancelled.ChildFolders);
+        reads = 0;
+        var mismatch = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount,
+            _ => new(DateTimeOffset.Now, [Entry(++reads <= 2 ? VolumeA : VolumeB)], true), "");
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, mismatch.Status);
+        Assert.Null(mismatch.Snapshot);
+        Assert.Empty(mismatch.Entries);
+        Assert.Empty(mismatch.ChildFolders);
+
+        reads = 0;
+        var filesOnly = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount,
+            token => { reads++; return Inventory(token); }, "A");
+        Assert.Equal(2, reads); // Второй проход не нужен, если папок в странице нет.
+        Assert.Single(filesOnly.Entries);
+        Assert.Empty(filesOnly.ChildFolders);
+    }
+
+    [Fact]
     public async Task RootAndFolderReturnOnlyImmediateChildrenPreservingCanonicalSpelling()
     {
         Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save([

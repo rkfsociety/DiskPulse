@@ -12,6 +12,8 @@ public sealed record VolumeFileIndexBrowseResult(
     public long? RecursiveObservedDirectories { get; init; }
     /// <summary>Сумма наблюдаемых логических длин по именам; null при переполнении/неизвестной длине.</summary>
     public long? RecursiveObservedLogicalBytes { get; init; }
+    /// <summary>Итоги дочерних папок только после отдельного запроса той же страницы и снимка.</summary>
+    public IReadOnlyList<VolumeFileIndexChildFolderSummary> ChildFolders { get; init; } = [];
     public bool MoreMatches => TotalMatches > Offset + Entries.Count;
     public static VolumeFileIndexBrowseResult Unavailable(VolumeFileIndexStatus status) =>
         new(status, null, null, [], 0, 0, null, null, null);

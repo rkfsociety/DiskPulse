@@ -32,7 +32,7 @@ public enum VolumeFileIndexStatus
     SavedComplete, SavedPartial, AvailableComplete, AvailablePartial, Empty, IdentityUnavailable,
     VolumeMismatch, LimitReached, Cancelled, Busy, RecoveryRequired, Corrupt, Unavailable,
     ConsentRequired, UnsupportedPlatform, Cleared, ClearPartial,
-    InvalidFolderPath, FolderNotObserved, FolderAmbiguous
+    InvalidFolderPath, FolderNotObserved, FolderAmbiguous, SnapshotChanged
 }
 
 /// <summary>Only a relative path, entry kind and per-name logical length. No content/physical identity.</summary>

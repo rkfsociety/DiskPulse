@@ -114,7 +114,7 @@ public sealed class VolumeAnalysisView : UserControl
                     if (folderState is not null)
                         return VolumeFileIndexBrowseResult.Unavailable(folderState.Value);
                     var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
-                    return await index.BrowseVolumeAsync(volume, mount, folder, maxResults: pageSize, offset: offset, cancellationToken: ct);
+                    return await index.BrowseVolumeWithChildFoldersAsync(volume, mount, folder, maxResults: pageSize, offset: offset, cancellationToken: ct);
                 }, ct),
                 (volume, mount, ct) => Task.Run(async () =>
                 {

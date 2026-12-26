@@ -597,14 +597,20 @@ internal sealed class VolumeFileIndexPanel : UserControl
                 $"Все наблюдаемые потомки в снимке: файловых записей {recursiveFiles}, записей папок {recursiveFolders} · логически {recursiveBytes} (по путям, не физический объём)",
                 $"All observed descendants in snapshot: {recursiveFiles} file records, {recursiveFolders} folder records · {recursiveBytes} logical (by path, not physical allocation)") +
                 (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"));
-            foreach (var item in result.Entries) AddIndexRow(item, snapshot);
+            var children = result.ChildFolders.ToDictionary(child => child.RelativePath, StringComparer.Ordinal);
+            foreach (var item in result.Entries)
+            {
+                children.TryGetValue(item.RelativePath, out var summary);
+                AddIndexRow(item, snapshot, summary);
+            }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
         finally { End(cts); }
     }
 
-    private void AddIndexRow(VolumeFileIndexEntry item, VolumeFileIndexDescriptor snapshot)
+    private void AddIndexRow(VolumeFileIndexEntry item, VolumeFileIndexDescriptor snapshot,
+        VolumeFileIndexChildFolderSummary? childSummary = null)
     {
         var row = new StackPanel { Spacing = 2 };
         string label = _browseMode ? item.RelativePath[(item.RelativePath.LastIndexOf('/') + 1)..] : item.RelativePath;
@@ -612,13 +618,24 @@ internal sealed class VolumeFileIndexPanel : UserControl
         if (item.Kind == VolumeTraversalEntryKind.Directory)
         {
             row.Children.Add(Note(L("Папка в снимке · открыть список", "Folder in snapshot · browse")));
+            if (childSummary is { } child)
+            {
+                string childBytes = child.LogicalBytesByName is long logical ? $"{logical:N0} {L("Б", "B")}" : "—";
+                string files = child.ObservedFiles?.ToString("N0") ?? "—";
+                string folders = child.ObservedDirectories?.ToString("N0") ?? "—";
+                row.Children.Add(Note(child.Ambiguous
+                    ? L("Неоднозначное имя папки · итоги неизвестны", "Ambiguous folder name · totals unknown")
+                    : L($"Наблюдаемые потомки: {files} файловых записей, {folders} записей папок · логически {childBytes}",
+                        $"Observed descendants: {files} file records, {folders} folder records · {childBytes} logical") +
+                      (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"))));
+            }
             var open = new Button
             {
                 Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Padding = new Thickness(6)
             };
             open.Classes.Add("secondary-btn");
-            open.IsEnabled = true;
+            open.IsEnabled = childSummary?.Ambiguous != true;
             open.Click += (_, _) => _ = BrowseAsync(0, item.RelativePath, snapshot);
             _rows.Children.Add(open);
             return;
@@ -674,6 +691,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         VolumeFileIndexStatus.RecoveryRequired => L("Найден незавершённый или неизвестный файл снимка. Очистка удаляет только распознанные файлы индекса.", "An unfinished or unknown snapshot file exists. Clearing only removes recognized index files."),
         VolumeFileIndexStatus.FolderNotObserved => L("Эта папка не наблюдалась в сохранённом снимке.", "This folder was not observed in the saved snapshot."),
         VolumeFileIndexStatus.FolderAmbiguous => L("Неоднозначное соответствие папки в снимке.", "Folder match in snapshot is ambiguous."),
+        VolumeFileIndexStatus.SnapshotChanged => L("Снимок изменился во время чтения. Откройте папки снимка заново.", "The snapshot changed during reading. Open the snapshot browser again."),
         VolumeFileIndexStatus.InvalidFolderPath => L("Некорректный путь папки в снимке.", "Invalid snapshot folder path."),
         VolumeFileIndexStatus.Corrupt => L("Снимок повреждён. Данные не показаны.", "Snapshot is corrupt. No data displayed."),
         _ => L("Сведения недоступны. Сохранённые данные не считаются актуальными.", "Data unavailable. Saved data is not assumed current.")
