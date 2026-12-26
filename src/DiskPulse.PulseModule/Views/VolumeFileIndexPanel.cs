@@ -337,6 +337,14 @@ internal sealed class VolumeFileIndexPanel : UserControl
             string folderCount = result.DirectObservedDirectories?.ToString("N0") ?? "—";
             _range.Text = L($"Записи {start:N0}–{end:N0} из {_total:N0} · файлы: {fileCount}, папки: {folderCount} · непосредственно наблюдаемые файлы: {bytes} (не размер поддерева)",
                 $"Entries {start:N0}–{end:N0} of {_total:N0} · files: {fileCount}, folders: {folderCount} · directly observed files: {bytes} (not subtree size)");
+            string recursiveBytes = result.RecursiveObservedLogicalBytes is long subtreeLogical ?
+                $"{subtreeLogical:N0} {L("Б", "B")}" : "—";
+            string recursiveFiles = result.RecursiveObservedFiles?.ToString("N0") ?? "—";
+            string recursiveFolders = result.RecursiveObservedDirectories?.ToString("N0") ?? "—";
+            _range.Text += "\n" + L(
+                $"Все наблюдаемые потомки в снимке: файловых записей {recursiveFiles}, записей папок {recursiveFolders} · логически {recursiveBytes} (по путям, не физический объём)",
+                $"All observed descendants in snapshot: {recursiveFiles} file records, {recursiveFolders} folder records · {recursiveBytes} logical (by path, not physical allocation)") +
+                (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"));
             foreach (var item in result.Entries) AddIndexRow(item, snapshot);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }

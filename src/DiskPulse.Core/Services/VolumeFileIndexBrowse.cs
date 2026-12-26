@@ -6,6 +6,12 @@ public sealed record VolumeFileIndexBrowseResult(
     IReadOnlyList<VolumeFileIndexEntry> Entries, long TotalMatches, long Offset,
     long? DirectObservedFiles, long? DirectObservedDirectories, long? DirectObservedLogicalBytes)
 {
+    /// <summary>Число записей-потомков по компонентному префиксу, не уникальные файлы/каталоги.
+    /// Выбранный каталог не включён в счётчик. Null, если запрос не проверен.</summary>
+    public long? RecursiveObservedFiles { get; init; }
+    public long? RecursiveObservedDirectories { get; init; }
+    /// <summary>Сумма наблюдаемых логических длин по именам; null при переполнении/неизвестной длине.</summary>
+    public long? RecursiveObservedLogicalBytes { get; init; }
     public bool MoreMatches => TotalMatches > Offset + Entries.Count;
     public static VolumeFileIndexBrowseResult Unavailable(VolumeFileIndexStatus status) =>
         new(status, null, null, [], 0, 0, null, null, null);
@@ -46,7 +52,12 @@ public sealed partial class VolumeFileIndexService
                 return NoBrowseResult(VolumeFileIndexStatus.FolderNotObserved, offset, result.Snapshot);
             return new VolumeFileIndexBrowseResult(result.Status, result.Snapshot, folder.CanonicalPath,
                 result.Matches, result.TotalMatches, offset, folder.Files, folder.Directories,
-                folder.Overflow ? null : folder.LogicalBytes);
+                folder.Overflow ? null : folder.LogicalBytes)
+            {
+                RecursiveObservedFiles = folder.RecursiveFiles,
+                RecursiveObservedDirectories = folder.RecursiveDirectories,
+                RecursiveObservedLogicalBytes = folder.RecursiveOverflow ? null : folder.RecursiveLogicalBytes
+            };
         });
     }
 
@@ -91,13 +102,17 @@ public sealed partial class VolumeFileIndexService
     {
         private readonly string _requested;
         private bool _caseCollision, _exactFile;
-        private string? _directParentSpelling;
+        private string? _observedPrefixSpelling;
         public string? CanonicalPath { get; private set; }
         public bool Ambiguous => _caseCollision || (CanonicalPath != null && _exactFile);
         public long Files { get; private set; }
         public long Directories { get; private set; }
         public long LogicalBytes { get; private set; }
         public bool Overflow { get; private set; }
+        public long RecursiveFiles { get; private set; }
+        public long RecursiveDirectories { get; private set; }
+        public long RecursiveLogicalBytes { get; private set; }
+        public bool RecursiveOverflow { get; private set; }
 
         public FolderQuery(string requested)
         {
@@ -115,7 +130,7 @@ public sealed partial class VolumeFileIndexService
                     if (CanonicalPath != null && !CanonicalPath.Equals(path, StringComparison.Ordinal))
                         _caseCollision = true;
                     CanonicalPath ??= path;
-                    if (_directParentSpelling != null && !_directParentSpelling.Equals(path, StringComparison.Ordinal))
+                    if (_observedPrefixSpelling != null && !_observedPrefixSpelling.Equals(path, StringComparison.Ordinal))
                         _caseCollision = true;
                 }
                 else
@@ -127,21 +142,40 @@ public sealed partial class VolumeFileIndexService
                 return false;
             }
 
-            int slash = path.LastIndexOf('/');
-            bool direct = slash < 0 ? _requested.Length == 0 :
-                path.AsSpan(0, slash).Equals(_requested.AsSpan(), StringComparison.OrdinalIgnoreCase);
-            if (!direct) return false;
-            if (slash >= 0)
+            // Проверяем именно компоненты пути: Directory2 не потомок Directory.
+            // Для корня любое имя является потомком. Суммы считают записи, а не
+            // уникальные физические объекты; промежуточные каталоги не реконструируются.
+            int prefixLength = _requested.Length;
+            bool descendant = prefixLength == 0 ||
+                (path.Length > prefixLength && path[prefixLength] == '/' &&
+                 path.AsSpan(0, prefixLength).Equals(_requested.AsSpan(), StringComparison.OrdinalIgnoreCase));
+            if (!descendant) return false;
+            if (prefixLength > 0)
             {
-                // A normal traversal uses the same canonical spelling for a parent and
-                // its children. Mixed spellings could be case-sensitive siblings or a
-                // concurrent rename. Do not combine those observations.
-                string parent = path[..slash];
-                if ((_directParentSpelling != null && !_directParentSpelling.Equals(parent, StringComparison.Ordinal)) ||
-                    (CanonicalPath != null && !CanonicalPath.Equals(parent, StringComparison.Ordinal)))
+                // Проверяем регистр префикса для ВСЕХ потомков, а не только прямых:
+                // иначе кейс-коллизия глубокой записи незаметно исказит итог папки.
+                var prefix = path.AsSpan(0, prefixLength);
+                if ((_observedPrefixSpelling != null && !prefix.Equals(_observedPrefixSpelling.AsSpan(), StringComparison.Ordinal)) ||
+                    (CanonicalPath != null && !prefix.Equals(CanonicalPath.AsSpan(), StringComparison.Ordinal)))
                     _caseCollision = true;
-                _directParentSpelling ??= parent;
+                _observedPrefixSpelling ??= path[..prefixLength];
             }
+
+            if (kind == VolumeTraversalEntryKind.Directory)
+                RecursiveDirectories++;
+            else
+            {
+                RecursiveFiles++;
+                if (logicalBytes is not long length || length < 0 || length > long.MaxValue - RecursiveLogicalBytes)
+                    RecursiveOverflow = true;
+                else if (!RecursiveOverflow)
+                    RecursiveLogicalBytes += length;
+            }
+
+            // Страницы и непосредственные итоги остаются ограниченными прямыми детьми.
+            int slash = path.LastIndexOf('/');
+            bool direct = prefixLength == 0 ? slash < 0 : slash == prefixLength;
+            if (!direct) return false;
 
             if (kind == VolumeTraversalEntryKind.Directory)
                 Directories++;

@@ -148,6 +148,11 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("result.CanonicalFolderPath", panel);
         Assert.Contains("result.DirectObservedLogicalBytes", panel);
         Assert.Contains("not subtree size", panel);
+        Assert.Contains("result.RecursiveObservedFiles", panel);
+        Assert.Contains("result.RecursiveObservedDirectories", panel);
+        Assert.Contains("result.RecursiveObservedLogicalBytes", panel);
+        Assert.Contains("by path, not physical allocation", panel);
+        Assert.Contains("partial data", panel);
         Assert.Contains("BrowseVolumeAsync(volume, mount, folder", source);
         Assert.DoesNotContain("Path.GetFullPath", panel);
         Assert.DoesNotContain("File.Open", panel);

@@ -65,6 +65,9 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Equal<long?>(1L, root.DirectObservedFiles);
         Assert.Equal<long?>(2L, root.DirectObservedDirectories);
         Assert.Equal<long?>(5L, root.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(4L, root.RecursiveObservedFiles);
+        Assert.Equal<long?>(3L, root.RecursiveObservedDirectories);
+        Assert.Equal<long?>(194L, root.RecursiveObservedLogicalBytes);
 
         var first = await Browse("fOlDeR", 1, 0);
         Assert.Equal(VolumeFileIndexStatus.AvailableComplete, first.Status);
@@ -73,20 +76,30 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Equal(2L, first.TotalMatches);
         Assert.True(first.MoreMatches);
         Assert.Equal<long?>(10L, first.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(2L, first.RecursiveObservedFiles);
+        Assert.Equal<long?>(1L, first.RecursiveObservedDirectories);
+        Assert.Equal<long?>(109L, first.RecursiveObservedLogicalBytes);
         var next = await Browse("Folder", 1, 1);
         Assert.Equal("Folder/Sub", Assert.Single(next.Entries).RelativePath);
         Assert.Equal(2L, next.TotalMatches);
         Assert.Equal(1L, next.Offset);
         Assert.False(next.MoreMatches);
         Assert.Equal<long?>(10L, next.DirectObservedLogicalBytes);
+        Assert.Equal(first.RecursiveObservedFiles, next.RecursiveObservedFiles);
+        Assert.Equal(first.RecursiveObservedDirectories, next.RecursiveObservedDirectories);
+        Assert.Equal(first.RecursiveObservedLogicalBytes, next.RecursiveObservedLogicalBytes);
         var sub = await Browse("folder/sub");
         Assert.Equal("Folder/Sub", sub.CanonicalFolderPath);
         Assert.Equal("Folder/Sub/deep.bin", Assert.Single(sub.Entries).RelativePath);
         Assert.Equal<long?>(99L, sub.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(1L, sub.RecursiveObservedFiles);
+        Assert.Equal<long?>(0L, sub.RecursiveObservedDirectories);
+        Assert.Equal<long?>(99L, sub.RecursiveObservedLogicalBytes);
         var beyond = await Browse("Folder", 1, 2);
         Assert.Empty(beyond.Entries);
         Assert.Equal(2L, beyond.TotalMatches);
         Assert.False(beyond.MoreMatches);
+        Assert.Equal(first.RecursiveObservedLogicalBytes, beyond.RecursiveObservedLogicalBytes);
     }
 
     [Fact]
@@ -99,6 +112,9 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Empty(empty.Entries);
         Assert.Equal<long?>(0L, empty.DirectObservedFiles);
         Assert.Equal<long?>(0L, empty.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(0L, empty.RecursiveObservedFiles);
+        Assert.Equal<long?>(0L, empty.RecursiveObservedDirectories);
+        Assert.Equal<long?>(0L, empty.RecursiveObservedLogicalBytes);
         foreach (var name in new[] { "Missing", "plain.txt", "Orphan", "Empt" })
         {
             var missing = await Browse(name);
@@ -107,6 +123,9 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
             Assert.Null(missing.CanonicalFolderPath);
             Assert.Null(missing.DirectObservedFiles);
             Assert.Null(missing.DirectObservedLogicalBytes);
+            Assert.Null(missing.RecursiveObservedFiles);
+            Assert.Null(missing.RecursiveObservedDirectories);
+            Assert.Null(missing.RecursiveObservedLogicalBytes);
             Assert.Empty(missing.Entries);
         }
     }
@@ -120,11 +139,16 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.False(partial.Snapshot!.Complete);
         Assert.Equal("Partial/seen", Assert.Single(partial.Entries).RelativePath);
         Assert.Equal<long?>(3L, partial.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(1L, partial.RecursiveObservedFiles);
+        Assert.Equal<long?>(3L, partial.RecursiveObservedLogicalBytes);
         var missing = await Browse("NotYetSeen");
         Assert.Equal(VolumeFileIndexStatus.FolderNotObserved, missing.Status);
         Assert.False(missing.Snapshot!.Complete);
         Assert.Empty(missing.Entries);
         Assert.Null(missing.DirectObservedLogicalBytes);
+        Assert.Null(missing.RecursiveObservedFiles);
+        Assert.Null(missing.RecursiveObservedDirectories);
+        Assert.Null(missing.RecursiveObservedLogicalBytes);
     }
 
     [Fact]
@@ -140,6 +164,7 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
             Assert.Empty(result.Entries);
             Assert.Null(result.CanonicalFolderPath);
             Assert.Null(result.DirectObservedLogicalBytes);
+            Assert.Null(result.RecursiveObservedLogicalBytes);
         }
     }
 
@@ -178,6 +203,8 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Equal(2, inventories);
         Assert.Empty(mismatch.Entries);
         Assert.Null(mismatch.DirectObservedLogicalBytes);
+        Assert.Null(mismatch.RecursiveObservedFiles);
+        Assert.Null(mismatch.RecursiveObservedLogicalBytes);
 
         var snapshot = File.ReadAllBytes(Primary);
         snapshot[^1] ^= 0x80;
@@ -186,11 +213,13 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Equal(VolumeFileIndexStatus.Corrupt, corrupt.Status);
         Assert.Empty(corrupt.Entries);
         Assert.Null(corrupt.DirectObservedLogicalBytes);
+        Assert.Null(corrupt.RecursiveObservedFiles);
+        Assert.Null(corrupt.RecursiveObservedLogicalBytes);
         Assert.Null(corrupt.Snapshot);
     }
 
     [Fact]
-    public async Task OverflowLeavesOnlyLogicalSumUnknownWithoutFabricatingRecursiveSize()
+    public async Task OverflowLeavesOnlyLogicalSumsUnknownWithoutFabricatingBytes()
     {
         var saved = await Save([Dir("Big"), FileRow("Big/a", long.MaxValue), FileRow("Big/b", 1)]);
         Assert.Equal(VolumeFileIndexStatus.SavedPartial, saved.Status);
@@ -199,6 +228,60 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Equal(2L, result.TotalMatches);
         Assert.Equal<long?>(2L, result.DirectObservedFiles);
         Assert.Null(result.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(2L, result.RecursiveObservedFiles);
+        Assert.Null(result.RecursiveObservedLogicalBytes);
+        var root = await Browse("");
+        Assert.Equal<long?>(0L, root.DirectObservedLogicalBytes);
+        Assert.Equal<long?>(2L, root.RecursiveObservedFiles);
+        Assert.Null(root.RecursiveObservedLogicalBytes);
+    }
+
+    [Fact]
+    public async Task DeepCaseMismatchBeforeFolderRecordDoesNotMergeDescendantTotals()
+    {
+        await Save([FileRow("mixed/Sub/leaf", 5), Dir("Mixed"), Dir("Mixed/Sub"),
+            FileRow("Mixed/Sub/one", 4)]);
+        var result = await Browse("Mixed");
+        Assert.Equal(VolumeFileIndexStatus.FolderAmbiguous, result.Status);
+        Assert.Null(result.RecursiveObservedFiles);
+        Assert.Null(result.RecursiveObservedLogicalBytes);
+        Assert.Empty(result.Entries);
+    }
+
+    [Fact]
+    public async Task RecursiveTotalsArePathRecordCountsNotDeduplicatedDirectoryTree()
+    {
+        await Save([Dir("Parent"), Dir("Parent/Case"), Dir("Parent/case"),
+            FileRow("Parent/Case/a", 3), FileRow("Parent/case/a", 7),
+            FileRow("Parent/Case/a", 3), FileRow("Parent/Unseen/leaf", 11),
+            Dir("Parentish"), FileRow("Parentish/not-child", 101)]);
+        var parent = await Browse("Parent");
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, parent.Status);
+        Assert.Equal<long?>(2L, parent.RecursiveObservedDirectories);
+        Assert.Equal<long?>(4L, parent.RecursiveObservedFiles);
+        Assert.Equal<long?>(24L, parent.RecursiveObservedLogicalBytes);
+        Assert.Equal<long?>(0L, parent.DirectObservedFiles);
+        Assert.Equal(VolumeFileIndexStatus.FolderAmbiguous, (await Browse("Parent/Case")).Status);
+        Assert.Equal(VolumeFileIndexStatus.FolderNotObserved, (await Browse("Parent/Unseen")).Status);
+    }
+
+    [Fact]
+    public async Task CancellationAfterReadDoesNotPublishAccumulatedRecursiveCounters()
+    {
+        await Save([Dir("Folder"), Dir("Folder/Sub"), FileRow("Folder/Sub/leaf", 10)]);
+        using var cts = new CancellationTokenSource();
+        int reads = 0;
+        var cancelled = await Service.BrowsePageAsync(Entry(), Mount, _ =>
+        {
+            if (++reads == 2) cts.Cancel();
+            return Inventory(CancellationToken.None);
+        }, "Folder", cancellationToken: cts.Token);
+        Assert.Equal(2, reads);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Empty(cancelled.Entries);
+        Assert.Null(cancelled.RecursiveObservedFiles);
+        Assert.Null(cancelled.RecursiveObservedDirectories);
+        Assert.Null(cancelled.RecursiveObservedLogicalBytes);
     }
 
     [Fact]
