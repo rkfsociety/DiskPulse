@@ -37,7 +37,8 @@ public sealed class VolumeCapacityHistoryView : UserControl
 
     private readonly Border _chartFrame;
 
-    public VolumeCapacityHistoryView(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? result)
+    public VolumeCapacityHistoryView(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? result,
+        VolumeCapacityTrend? trend = null)
     {
         _chartFrame = new Border
         {
@@ -53,14 +54,14 @@ public sealed class VolumeCapacityHistoryView : UserControl
         };
         card.Classes.Add("inner-card");
         Content = card;
-        SetResult(volume, result);
+        SetResult(volume, result, trend);
     }
 
     /// <summary>
     /// Replace the selected volume and measurement snapshot together. Does not
     /// retain a stale result when the caller changes device or loses access.
     /// </summary>
-    public void SetResult(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? result)
+    public void SetResult(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? result, VolumeCapacityTrend? trend = null)
     {
         _content.Children.Clear();
         var data = Project(volume, result);
@@ -70,7 +71,7 @@ public sealed class VolumeCapacityHistoryView : UserControl
             Text = L("История свободного места", "Free space history"),
             FontSize = 14, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap
         });
-        if (!VolumeCapacityHistoryService.TryGetVolumeKey(volume, out _))
+        if (!VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var volumeKey))
         {
             _content.Children.Add(Note(L(
                 "Для этого тома нет надёжного постоянного идентификатора истории.",
@@ -160,6 +161,16 @@ public sealed class VolumeCapacityHistoryView : UserControl
             _content.Children.Add(Note(L(
                 $"Изменение свободного места между первой и последней точкой: {FormatDelta(change.FreeDeltaBytes)}",
                 $"Free-space change between first and last samples: {FormatDelta(change.FreeDeltaBytes)}")));
+
+        // Проекция вычисляется снаружи, на том же снимке метаданных. Не
+        // показываем числовую оценку для иного тома/старой истории.
+        if (trend is { Status: VolumeCapacityTrendStatus.Increasing or VolumeCapacityTrendStatus.Decreasing } &&
+            (trend.VolumeKey != volumeKey || trend.CapacityBytes != latest.TotalBytes ||
+             trend.CapacityBytes != volume.TotalBytes || trend.LatestObservedAt != latest.ObservedAt ||
+             result?.Status is not (VolumeCapacityHistoryStatus.Available or VolumeCapacityHistoryStatus.Saved
+                 or VolumeCapacityHistoryStatus.Unchanged)))
+            trend = null;
+        _content.Children.Add(Note(DescribeTrend(trend)));
     }
 
     /// <summary>
@@ -209,6 +220,44 @@ public sealed class VolumeCapacityHistoryView : UserControl
             capacityChanged);
     }
 
+    private static string DescribeTrend(VolumeCapacityTrend? trend)
+    {
+        if (trend is { Status: VolumeCapacityTrendStatus.Increasing or VolumeCapacityTrendStatus.Decreasing,
+            FreeBytesPerDay: double rate, DirectionAgreement: double agreement,
+            ObservedSpan: TimeSpan span, LatestObservedAt: DateTimeOffset latest } &&
+            double.IsFinite(rate) && double.IsFinite(agreement))
+        {
+            string speed = FormatQuantity(Math.Abs(rate));
+            string text = rate < 0
+                ? L($"Оценка: свободное место уменьшается примерно на {speed}/сут.", $"Estimate: free space falls by about {speed}/day.")
+                : L($"Оценка: свободное место увеличивается примерно на {speed}/сут.", $"Estimate: free space rises by about {speed}/day.");
+            text += " " + L(
+                $"{trend.ObservationCount:N0} измерений за {span.TotalDays:0.#} сут.; согласованность направления {agreement:P0} (не вероятность), на {latest.ToLocalTime():g}.",
+                $"{trend.ObservationCount:N0} measurements over {span.TotalDays:0.#} days; direction agreement {agreement:P0} (not probability), as of {latest.ToLocalTime():g}.");
+            if (rate < 0)
+                text += " " + (trend.EstimatedDaysToZero is double days && double.IsFinite(days) && days > 0
+                    ? days < 1
+                        ? L("От последнего замера до нуля: менее суток при том же темпе.", "From latest sample to zero: less than a day at the same rate.")
+                        : L($"От последнего замера до нуля: около {days:0.#} сут. при том же темпе.", $"From latest sample to zero: about {days:0.#} days at the same rate.")
+                    : L("Надёжной оценки срока до нуля нет.", "No reliable time-to-zero estimate."));
+            return text;
+        }
+
+        return trend?.Status switch
+        {
+            VolumeCapacityTrendStatus.InsufficientHistory => L(
+                "Оценка недоступна: нужны измерения минимум за 5 разных дней с интервалом наблюдения не менее 7 суток, без разрывов более 72 ч.",
+                "Estimate unavailable: need measurements on at least 5 different days spanning 7 days, without gaps over 72 h."),
+            VolumeCapacityTrendStatus.Stale => L("Оценка недоступна: последняя точка старше 48 ч.", "Estimate unavailable: latest sample is over 48 h old."),
+            VolumeCapacityTrendStatus.CapacityChanged => L("Оценка недоступна: ёмкость тома менялась.", "Estimate unavailable: volume capacity changed."),
+            VolumeCapacityTrendStatus.CurrentReadingChanged => L("Оценка недоступна: текущее свободное место существенно отличается от последней точки.",
+                "Estimate unavailable: current free space differs substantially from the latest sample."),
+            VolumeCapacityTrendStatus.Unstable => L("Оценка недоступна: нет устойчивого изменения или данные противоречивы.", "Estimate unavailable: no stable change or inconsistent data."),
+            VolumeCapacityTrendStatus.LatestEmpty => L("Оценка не нужна: последнее измерение свободного места — ноль.", "No estimate needed: latest measured free space is zero."),
+            _ => L("Оценка недоступна: нужна актуальная подтверждённая история тома.", "Estimate unavailable: current verified volume history is required.")
+        };
+    }
+
     private static TextBlock Note(string text) => new()
     {
         Text = text, TextWrapping = TextWrapping.Wrap, Opacity = 0.85, FontSize = 12
@@ -231,7 +280,12 @@ public sealed class VolumeCapacityHistoryView : UserControl
     private static string FormatBytes(long? value)
     {
         if (value is not long bytes || bytes < 0) return "—";
-        double number = bytes;
+        return FormatQuantity(bytes);
+    }
+
+    private static string FormatQuantity(double number)
+    {
+        if (!double.IsFinite(number) || number < 0) return "—";
         string[] units = Russian ? ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"]
             : ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
         int index = 0;

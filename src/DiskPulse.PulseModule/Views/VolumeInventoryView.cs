@@ -89,17 +89,34 @@ public sealed class VolumeInventoryView : UserControl
         try
         {
             // The OS may take time on a disconnected device; never block Avalonia's UI thread.
-            var (snapshot, history) = await Task.Run(() =>
+            var (snapshot, history, trends) = await Task.Run(() =>
             {
                 var observed = _service.Read(cts.Token);
                 cts.Token.ThrowIfCancellationRequested();
                 var now = DateTimeOffset.UtcNow;
                 var saved = _history is null ? null : recordObservation ? _history.Record(observed, now) : _history.Read(now);
-                return (observed, saved);
+                var estimateAt = DateTimeOffset.UtcNow;
+                var unique = VolumeCapacityTrendService.GetFreshUniqueVolumeKeys(observed, estimateAt);
+                var estimates = new Dictionary<string, VolumeCapacityTrend>(StringComparer.Ordinal);
+                if (saved is { } historyResult)
+                {
+                    var byKey = historyResult.Samples.GroupBy(s => s.VolumeKey, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
+                    foreach (var volume in observed.Volumes)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        if (!VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var key) || !unique.Contains(key))
+                            continue;
+                        var selectedHistory = new VolumeCapacityHistoryResult(historyResult.Status,
+                            byKey.TryGetValue(key, out var samples) ? samples : Array.Empty<VolumeCapacitySample>());
+                        estimates[key] = VolumeCapacityTrendService.Estimate(volume, selectedHistory, estimateAt, verifiedUniqueInventory: true);
+                    }
+                }
+                return (observed, saved, estimates);
             }, cts.Token);
             if (!_attached || cts.IsCancellationRequested) return;
             foreach (var volume in snapshot.Volumes)
-                _rows.Children.Add(Render(volume, history));
+                _rows.Children.Add(Render(volume, history, trends));
             _status.Text = snapshot.Volumes.Count == 0
                 ? L("Доступных сведений о томах нет.", "No volume information is available.")
                 : L($"Найдено: {snapshot.Volumes.Count}. Проверено: {snapshot.ObservedAt:g}.",
@@ -125,7 +142,8 @@ public sealed class VolumeInventoryView : UserControl
         }
     }
 
-    private Control Render(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? history)
+    private Control Render(VolumeInventoryEntry volume, VolumeCapacityHistoryResult? history,
+        IReadOnlyDictionary<string, VolumeCapacityTrend> trends)
     {
         var roots = volume.MountPaths.Count > 0
             ? string.Join(" · ", volume.MountPaths)
@@ -186,8 +204,8 @@ public sealed class VolumeInventoryView : UserControl
             row.Children.Add(detailText);
             if (linuxLocal || windowsLocal) row.Children.Add(temperaturePanel);
         }
-        if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out _))
-            row.Children.Add(new VolumeCapacityHistoryView(volume, history));
+        if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var historyKey))
+            row.Children.Add(new VolumeCapacityHistoryView(volume, history, trends.TryGetValue(historyKey, out var trend) ? trend : null));
         return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
     }
 
