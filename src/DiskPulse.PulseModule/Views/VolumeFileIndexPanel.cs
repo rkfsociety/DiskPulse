@@ -201,7 +201,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
             bool yes = await _dialogs.ConfirmAsync(L("Сохранить локальный снимок", "Save local snapshot"),
                 L("Имена и относительные пути выбранного тома будут записаны локально. Новый готовый снимок заменит предыдущий, даже если он от другого тома. Файлы пользователя не удаляются. Продолжить?",
                   "Names and relative paths from the selected volume will be saved locally. A new finished snapshot replaces the previous one, even for another volume. User files are not deleted. Continue?"),
-                L("Создать снимок", "Create snapshot"), L("Отмена", "Cancel"), ct: cts.Token);
+                L("Создать снимок", "Create snapshot"), L("Отмена", "Cancel"), false, cts.Token);
             if (!yes || !CanPublish(cts)) return;
             ResetResults();
             _status.Text = L("Идёт ограниченный обход и запись снимка…", "Scanning within limits and writing the snapshot…");
@@ -264,7 +264,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
             bool yes = await _dialogs.ConfirmAsync(L("Удалить локальный снимок", "Clear local snapshot"),
                 L("Будут удалены только сохранённый индекс DiskPulse и его временный файл, не файлы на томах. Это нельзя отменить.",
                   "Only the DiskPulse saved index and its temporary file will be removed, not files on volumes. This cannot be undone."),
-                L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), isDestructive: true, ct: cts.Token);
+                L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), true, cts.Token);
             if (!yes || !CanPublish(cts)) return;
             ResetResults();
             var message = await _clear(cts.Token);

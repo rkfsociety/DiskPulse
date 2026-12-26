@@ -116,7 +116,7 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("_find.Click += (_, _) => _ = SearchAsync(0", panel);
         Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
         Assert.Contains("if (!yes || !CanPublish(cts)) return;", panel);
-        Assert.Contains("isDestructive: true", panel);
+        Assert.Contains("L(\"Отмена\", \"Cancel\"), true, cts.Token", panel);
         Assert.Contains("expected != snapshot", panel);
         Assert.Contains("result.Offset != offset", panel);
         Assert.Contains("DetachedFromVisualTree", panel);
