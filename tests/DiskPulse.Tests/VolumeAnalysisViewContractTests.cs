@@ -1,0 +1,81 @@
+using Cleaner;
+using DiskPulse.PulseModule.Views;
+using Xunit;
+
+namespace Cleaner.Tests;
+
+/// <summary>Pure eligibility and structural checks; no Avalonia runtime or real volume scan.</summary>
+public sealed class VolumeAnalysisViewContractTests
+{
+    private static VolumeInventoryEntry Entry(
+        string[] mounts, VolumeInventoryKind kind, VolumeInventoryAvailability availability,
+        string? source = null, string? fs = "ntfs") =>
+        new("synthetic", mounts, "test", fs, kind, availability, 100, 50, 50, source);
+
+    [Fact]
+    public void WindowsSelector_AcceptsOnlyExplicitReadyLocalDriveLetterRoot()
+    {
+        var local = Entry(["C:\\", "C:\\mounted\\"], VolumeInventoryKind.Fixed, VolumeInventoryAvailability.Available);
+        Assert.True(VolumeAnalysisView.IsEligibleMount(local, "c:\\", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "C:\\mounted\\", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "D:\\", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "C:", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "\\\\host\\share\\", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Kind = VolumeInventoryKind.Network }, "C:\\", windows: true));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Availability = VolumeInventoryAvailability.Partial }, "C:\\", windows: true));
+    }
+
+    [Fact]
+    public void LinuxSelector_RequiresAvailableLocalBlockSourceWithoutGuessingKind()
+    {
+        var local = Entry(["/", "/mnt/disk"], VolumeInventoryKind.Unknown, VolumeInventoryAvailability.Available,
+            "/dev/sda1", "ext4");
+        Assert.True(VolumeAnalysisView.IsEligibleMount(local, "/", windows: false));
+        Assert.True(VolumeAnalysisView.IsEligibleMount(local, "/mnt/disk", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "/mnt/disk/../other", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local, "/unlisted", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Source = "host:/share", FileSystem = "nfs" }, "/", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { FileSystem = "fuse.sshfs" }, "/", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Source = null }, "/", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Kind = VolumeInventoryKind.Network }, "/", windows: false));
+        Assert.False(VolumeAnalysisView.IsEligibleMount(local with { Availability = VolumeInventoryAvailability.Unknown }, "/", windows: false));
+    }
+
+    private static string Source()
+    {
+        DirectoryInfo? directory = new(AppContext.BaseDirectory);
+        while (directory is not null && !System.IO.File.Exists(Path.Combine(directory.FullName, "DiskPulse.sln")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        return System.IO.File.ReadAllText(Path.Combine(directory!.FullName, "src", "DiskPulse.PulseModule", "Views", "VolumeAnalysisView.cs"));
+    }
+
+    [Fact]
+    public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
+    {
+        string source = Source();
+        Assert.Contains("_start.Click += (_, _) => _ = StartAnalysisAsync();", source);
+        Assert.Contains("_mounts.SelectedIndex = _preferredMount is null ? -1", source);
+        Assert.Contains("if (!Idle || Selected is not { } choice) return;", source);
+        int start = source.IndexOf("private async Task StartAnalysisAsync()", StringComparison.Ordinal);
+        int render = source.IndexOf("private void RenderResult", StringComparison.Ordinal);
+        Assert.True(start > 0 && render > start);
+        string operation = source[start..render];
+        Assert.Contains("_results.Children.Clear();", operation);
+        Assert.Contains("_analysis.AnalyzeAsync(choice.Path, cancellationToken: cts.Token, progress: progress)", operation);
+        Assert.Contains("cts.IsCancellationRequested || generation != _generation", operation);
+        Assert.DoesNotContain("_analysis.AnalyzeAsync", source[..start]);
+        Assert.Contains("DetachedFromVisualTree", source);
+        Assert.Contains("_activeScan?.Cancel();", source);
+        Assert.Contains("IsIndeterminate = true", source);
+        Assert.Contains("new Progress<VolumeAnalysisProgress>", operation);
+        Assert.Contains("!ReferenceEquals(_activeScan, cts)", operation);
+        Assert.Contains("result.IsPartial", source);
+        Assert.Contains("Physical allocation: —", source);
+        Assert.Contains("t.SkippedLinksOrOffline", source);
+        Assert.DoesNotContain("File.Delete(", source);
+        Assert.DoesNotContain("Process.Start(", source);
+        Assert.DoesNotContain("HttpClient", source);
+        Assert.DoesNotContain("Clipboard", source);
+    }
+}

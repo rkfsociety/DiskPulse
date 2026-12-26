@@ -1,0 +1,459 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Cleaner;
+
+namespace DiskPulse.PulseModule.Views;
+
+/// <summary>
+/// Explicit, cancellable read-only analysis of a selected local volume.
+/// No cleanup permission or persistent index is created by this view.
+/// </summary>
+public sealed class VolumeAnalysisView : UserControl
+{
+    private readonly VolumeInventoryService _inventory = new();
+    private readonly VolumeAnalysisService _analysis = new();
+    private readonly ComboBox _mounts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly Button _refresh = new();
+    private readonly Button _start = new();
+    private readonly Button _cancel = new();
+    private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+    private readonly StackPanel _results = new() { Spacing = 10 };
+    private CancellationTokenSource? _activeRead;
+    private CancellationTokenSource? _activeScan;
+    private bool _attached;
+    private bool _disposed;
+    private bool _updatingMounts;
+    private long _generation;
+    private string? _preferredMount;
+
+    private static bool Russian => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+    private static string L(string ru, string en) => Russian ? ru : en;
+    public static string NavigationLabel => L("Анализ пространства", "Space analysis");
+
+    private sealed record MountChoice(string Path, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    public VolumeAnalysisView() : this(null, null) { }
+
+    /// <summary>
+    /// An optional explicit choice supplied by the inventory view; it must
+    /// be present in a fresh available-local-volume inventory before Start.
+    /// </summary>
+    public VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount)
+    {
+        if (selectedVolume is not null && selectedMount is not null &&
+            IsEligibleMount(selectedVolume, selectedMount, OperatingSystem.IsWindows()))
+            _preferredMount = Normalize(selectedMount);
+
+        _refresh.Content = L("Обновить тома", "Refresh volumes");
+        _refresh.Classes.Add("secondary-btn");
+        _start.Content = L("Начать анализ", "Start analysis");
+        _start.Classes.Add("primary-btn");
+        _cancel.Content = L("Отменить", "Cancel");
+        _cancel.Classes.Add("secondary-btn");
+
+        var title = Heading(L("Анализ пространства", "Space analysis"), 20);
+        var description = Note(L(
+            "Только чтение метаданных выбранного тома. Анализ не читает содержимое файлов, ничего не удаляет и не отправляет. Логические размеры по именам могут включать жёсткие ссылки несколько раз; физическое место неизвестно.",
+            "Read-only metadata of the selected volume. Analysis does not read file contents, delete or transmit anything. Logical lengths by name can include hard links more than once; physical space is unknown."));
+        var buttons = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var button in new[] { _refresh, _start, _cancel })
+        {
+            button.Margin = new Thickness(0, 0, 8, 4);
+            buttons.Children.Add(button);
+        }
+        var selection = new StackPanel { Spacing = 6 };
+        selection.Children.Add(Heading(L("Том", "Volume"), 13));
+        selection.Children.Add(_mounts);
+        selection.Children.Add(buttons);
+        selection.Children.Add(_progress);
+        selection.Children.Add(_status);
+        var content = new StackPanel { Spacing = 12, Margin = new Thickness(16) };
+        content.Children.Add(title);
+        content.Children.Add(description);
+        content.Children.Add(Card(selection));
+        content.Children.Add(_results);
+        Content = new ScrollViewer
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+
+        _refresh.Click += (_, _) => _ = ReloadVolumesAsync();
+        _start.Click += (_, _) => _ = StartAnalysisAsync();
+        _cancel.Click += (_, _) =>
+        {
+            _activeScan?.Cancel();
+            _status.Text = L("Остановка…", "Stopping…");
+            UpdateControls();
+        };
+        _mounts.SelectionChanged += (_, _) =>
+        {
+            if (_updatingMounts || _activeScan is not null) return;
+            _results.Children.Clear();
+            _preferredMount = (_mounts.SelectedItem as MountChoice)?.Path;
+            _status.Text = _preferredMount is null
+                ? L("Выберите том для анализа.", "Select a volume to analyze.")
+                : L("Том выбран. Нажмите «Начать анализ».", "Volume selected. Press Start analysis.");
+            UpdateControls();
+        };
+        AttachedToVisualTree += (_, _) =>
+        {
+            if (_disposed) return;
+            _attached = true;
+            UpdateControls();
+            // Inventory metadata only. File traversal starts exclusively on Click.
+            _ = ReloadVolumesAsync();
+        };
+        DetachedFromVisualTree += (_, _) =>
+        {
+            _attached = false;
+            _generation++;
+            _activeRead?.Cancel();
+            _activeScan?.Cancel();
+            _results.Children.Clear();
+            UpdateControls();
+        };
+        UpdateControls();
+    }
+
+    public void DisposeResources()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _attached = false;
+        _generation++;
+        _activeRead?.Cancel();
+        _activeScan?.Cancel();
+        _results.Children.Clear();
+        UpdateControls();
+    }
+
+    private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    /// <summary>
+    /// Pure selection validation from inventory metadata; the traversal itself
+    /// independently verifies a ready actual local root. Windows directory
+    /// mount points need a future volume-handle-based traversal, not fallback
+    /// to their parent drive, so only drive-letter roots are offered here.
+    /// </summary>
+    public static bool IsEligibleMount(VolumeInventoryEntry volume, string mount, bool windows)
+    {
+        if (volume.Availability != VolumeInventoryAvailability.Available ||
+            string.IsNullOrWhiteSpace(mount))
+            return false;
+        // Test and validate the syntax without touching the actual filesystem.
+        if (windows)
+        {
+            if (volume.Kind is not (VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)) return false;
+            if (mount.Length != 3 || !char.IsAsciiLetter(mount[0]) || mount[1] != ':' ||
+                mount[2] is not ('\\' or '/')) return false;
+            return volume.MountPaths.Any(path => string.Equals(path.Replace('/', '\\'), mount.Replace('/', '\\'),
+                StringComparison.OrdinalIgnoreCase));
+        }
+        // Linux inventory deliberately reports local block volumes as Unknown
+        // kind. Reuse its exact local-source/filesystem gate, not a kind guess.
+        if (volume.Kind is not (VolumeInventoryKind.Unknown or VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable) ||
+            string.IsNullOrWhiteSpace(volume.Source) || string.IsNullOrWhiteSpace(volume.FileSystem) ||
+            !VolumeInventoryService.CanProbeLinuxMount(new VolumeInventoryService.LinuxMount(
+                volume.LogicalId, mount, volume.FileSystem, volume.Source))) return false;
+        if (!mount.StartsWith("/", StringComparison.Ordinal) || mount.StartsWith("//", StringComparison.Ordinal))
+            return false;
+        // A mount namespace path from inventory can contain spaces. Reject
+        // arbitrary relative input or dot segments, not legitimate names.
+        if (mount.Split('/', StringSplitOptions.RemoveEmptyEntries).Any(p => p is "." or "..")) return false;
+        string candidate = mount.TrimEnd('/');
+        return volume.MountPaths.Any(path => path.StartsWith("/", StringComparison.Ordinal) &&
+            string.Equals(path.TrimEnd('/'), candidate, StringComparison.Ordinal));
+    }
+
+    private MountChoice? Selected => _mounts.SelectedItem as MountChoice;
+    private bool Idle => _attached && !_disposed && _activeScan is null && _activeRead is null;
+
+    private void UpdateControls()
+    {
+        bool idle = Idle;
+        _refresh.IsEnabled = idle;
+        _start.IsEnabled = idle && Selected is not null;
+        _mounts.IsEnabled = idle;
+        _cancel.IsEnabled = _attached && !_disposed && _activeScan is { IsCancellationRequested: false };
+        _progress.IsVisible = _attached && !_disposed && _activeScan is not null;
+    }
+
+    private async Task ReloadVolumesAsync()
+    {
+        if (!Idle) return;
+        long generation = ++_generation;
+        using var cts = new CancellationTokenSource();
+        _activeRead = cts;
+        _results.Children.Clear();
+        _status.Text = L("Чтение сведений о локальных томах…", "Reading local volume metadata…");
+        _updatingMounts = true;
+        _mounts.ItemsSource = null;
+        _mounts.SelectedIndex = -1;
+        _updatingMounts = false;
+        UpdateControls();
+        try
+        {
+            var snapshot = await Task.Run(() => _inventory.Read(cts.Token), cts.Token);
+            if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation) return;
+            bool windows = OperatingSystem.IsWindows();
+            if (!windows && !OperatingSystem.IsLinux())
+            {
+                _status.Text = L("Обход томов на этой платформе пока не поддерживается.", "Volume traversal is not supported on this platform yet.");
+                return;
+            }
+            var comparer = windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var choices = snapshot.Volumes.SelectMany(v => v.MountPaths
+                .Where(mount => IsEligibleMount(v, mount, windows))
+                .Select(mount => new MountChoice(Normalize(mount), string.IsNullOrWhiteSpace(v.Label)
+                    ? mount : $"{mount} · {v.Label}")))
+                .DistinctBy(choice => choice.Path, comparer).OrderBy(choice => choice.Path, comparer).ToArray();
+            _updatingMounts = true;
+            _mounts.ItemsSource = choices;
+            // Do not automatically select a drive just because one exists.
+            _mounts.SelectedIndex = _preferredMount is null ? -1 :
+                Array.FindIndex(choices, choice => comparer.Equals(choice.Path, _preferredMount));
+            _updatingMounts = false;
+            _preferredMount = Selected?.Path;
+            _status.Text = choices.Length == 0
+                ? L("Подтверждённых доступных локальных корней нет.", "No confirmed available local roots.")
+                : Selected is null
+                    ? L("Выберите том для анализа.", "Select a volume to analyze.")
+                    : L("Том выбран. Нажмите «Начать анализ».", "Volume selected. Press Start analysis.");
+            if (!snapshot.Complete)
+                _status.Text += " " + L("Список томов может быть неполным.", "The volume list may be incomplete.");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && !_disposed && !cts.IsCancellationRequested)
+                _status.Text = L("Не удалось получить сведения. Повторите проверку.", "Volume metadata is unavailable. Try again.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeRead, cts)) _activeRead = null;
+            _updatingMounts = false;
+            UpdateControls();
+            if (_attached && !_disposed && generation != _generation) _ = ReloadVolumesAsync();
+        }
+    }
+
+    private async Task StartAnalysisAsync()
+    {
+        if (!Idle || Selected is not { } choice) return;
+        long generation = ++_generation;
+        using var cts = new CancellationTokenSource();
+        _activeScan = cts;
+        // A new run or cancellation must never leave the old report looking current.
+        _results.Children.Clear();
+        _status.Text = L("Чтение метаданных. Общий объём обхода заранее неизвестен.", "Reading metadata. The total traversal size is not known in advance.");
+        UpdateControls();
+        try
+        {
+            var progress = new Progress<VolumeAnalysisProgress>(observed =>
+            {
+                if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation
+                    || !ReferenceEquals(_activeScan, cts)) return;
+                _status.Text = L($"Наблюдалось файлов: {observed.ObservedFiles:N0} · папок: {observed.ObservedDirectories:N0} · логически: {Capacity(observed.LogicalBytesByName, observed.LogicalSizeOverflow)} (итог неизвестен)",
+                    $"Observed files: {observed.ObservedFiles:N0} · folders: {observed.ObservedDirectories:N0} · logical: {Capacity(observed.LogicalBytesByName, observed.LogicalSizeOverflow)} (total unknown)");
+            });
+            var result = await _analysis.AnalyzeAsync(choice.Path, cancellationToken: cts.Token, progress: progress);
+            if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation) return;
+            RenderResult(result, choice.Path);
+            _status.Text = result.IsPartial
+                ? L("Обход завершён с ограничениями. Показаны только полученные сведения.", "Traversal ended with limitations. Only observed data is shown.")
+                : L("Обход завершён. Показаны наблюдаемые логические размеры.", "Traversal finished. Observed logical lengths are shown.");
+        }
+        catch (VolumeAnalysisBusyException)
+        {
+            if (_attached && !_disposed && generation == _generation)
+                _status.Text = L("Анализ уже выполняется в другом экземпляре DiskPulse.", "A volume analysis is already running in another DiskPulse instance.");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            if (_attached && !_disposed && generation == _generation)
+                _status.Text = L("Анализ отменён. Неполный отчёт не сохранён.", "Analysis cancelled. No incomplete report was saved.");
+        }
+        catch (Exception)
+        {
+            if (_attached && !_disposed && generation == _generation)
+                _status.Text = L("Не удалось выполнить анализ. Проверьте доступность тома.", "Analysis unavailable. Check that the volume is still accessible.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeScan, cts)) _activeScan = null;
+            UpdateControls();
+            if (_attached && !_disposed && generation != _generation) _ = ReloadVolumesAsync();
+        }
+    }
+
+    private void RenderResult(VolumeAnalysisResult result, string mount)
+    {
+        var t = result.Traversal;
+        long knownFiles = result.Categories.Sum(c => c.KnownLogicalFiles);
+        bool hasKnown = knownFiles > 0 || !result.IsPartial;
+        string logical = hasKnown ? Capacity(t.LogicalBytesByName, result.LogicalSizeOverflow) : "—";
+        var overview = new StackPanel { Spacing = 6 };
+        overview.Children.Add(Heading($"{L("Том", "Volume")} {mount}", 15));
+        overview.Children.Add(Note(L(
+            $"Проверено: {t.FinishedAtUtc.ToLocalTime():g} · {Elapsed(t.FinishedAtUtc - t.StartedAtUtc)}",
+            $"Checked: {t.FinishedAtUtc.ToLocalTime():g} · {Elapsed(t.FinishedAtUtc - t.StartedAtUtc)}")));
+        overview.Children.Add(Heading(logical, 24));
+        overview.Children.Add(Note(L("Наблюдаемые логические байты по именам · не физическое место",
+            "Observed logical bytes by name · not physical space")));
+        overview.Children.Add(Note(L(
+            $"Файлы: {t.ObservedFiles:N0} · Папки: {t.ObservedDirectories:N0} · Проверено записей: {t.ExaminedEntries:N0}",
+            $"Files: {t.ObservedFiles:N0} · Folders: {t.ObservedDirectories:N0} · Examined entries: {t.ExaminedEntries:N0}")));
+        overview.Children.Add(Note(L(
+            $"Неизвестный размер: {result.UnknownLogicalFiles:N0} · Физический объём: —",
+            $"Unknown length: {result.UnknownLogicalFiles:N0} · Physical allocation: —")));
+        overview.Children.Add(Heading(result.IsPartial ? L("Неполное покрытие", "Partial coverage")
+            : L("Обход доступной области завершён", "Accessible scope traversed"), 13));
+        overview.Children.Add(Note(EndReason(t.EndReason)));
+        overview.Children.Add(Note(L(
+            $"Ссылки/placeholder: {t.SkippedLinksOrOffline:N0} · Другие точки монтирования: {t.SkippedMounts:N0} · Недоступно: {t.UnavailableEntries:N0} · Ограничение глубины: {t.DepthLimitSkips:N0}",
+            $"Links/placeholders: {t.SkippedLinksOrOffline:N0} · Other mounts: {t.SkippedMounts:N0} · Unavailable: {t.UnavailableEntries:N0} · Depth limit: {t.DepthLimitSkips:N0}")));
+        if (result.LogicalSizeOverflow)
+            overview.Children.Add(Note(L("Счётчик размера переполнен; значение является нижней границей.", "Size counter overflowed; the value is a lower bound.")));
+        _results.Children.Add(Card(overview));
+
+        var chart = new StackPanel { Spacing = 7 };
+        chart.Children.Add(Heading(L("Категории", "Categories"), 15));
+        chart.Children.Add(Note(L("Доли наблюдаемых логических размеров, не заполнение диска. Категории определены по именам, не по содержимому.",
+            "Share of observed logical lengths, not disk usage. Categories are name-based, not content-based.")));
+        foreach (var category in result.Categories.OrderByDescending(c => c.LogicalBytesByName))
+        {
+            if (category.ObservedFiles == 0) continue;
+            var known = category.KnownLogicalFiles > 0;
+            var row = new StackPanel { Spacing = 3 };
+            row.Children.Add(Heading($"{CategoryName(category.Class)} · {category.ObservedFiles:N0}", 12));
+            string size = known ? Capacity(category.LogicalBytesByName, category.LogicalSizeOverflow) : "—";
+            bool comparable = known && !result.LogicalSizeOverflow && !category.LogicalSizeOverflow && t.LogicalBytesByName > 0;
+            double percent = comparable ? Math.Clamp(category.LogicalBytesByName * 100d / t.LogicalBytesByName, 0, 100) : 0;
+            row.Children.Add(Note(comparable ? $"{size} · {percent:0.#}%" : size));
+            if (comparable)
+                row.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = percent, Height = 5, IsIndeterminate = false });
+            chart.Children.Add(row);
+        }
+        if (!result.Categories.Any(c => c.ObservedFiles > 0))
+            chart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
+        _results.Children.Add(Card(chart));
+
+        var files = new StackPanel { Spacing = 6 };
+        files.Children.Add(Heading(L("Крупнейшие файлы · до 100", "Largest files · up to 100"), 15));
+        foreach (var item in result.LargestFiles)
+            files.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
+        if (result.LargestFiles.Count == 0)
+            files.Children.Add(Note(L("Нет подтверждённых логических размеров.", "No confirmed logical lengths.")));
+        var folders = new StackPanel { Spacing = 6 };
+        folders.Children.Add(Heading(L("Папки в корне · до 100", "Top-level folders · up to 100"), 15));
+        folders.Children.Add(Note(L("Только наблюдавшиеся потомки, не гарантированный полный размер.", "Observed descendants only, not a guaranteed complete size.")));
+        foreach (var item in result.LargestDirectChildFolders)
+            folders.Children.Add(PathRow(item.RelativePath,
+                $"{Capacity(item.LogicalBytesByName, item.LogicalSizeOverflow)} · " +
+                L($"файлов: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}", $"files: {item.KnownLogicalFiles:N0}/{item.ObservedFiles:N0}")));
+        if (result.LargestDirectChildFolders.Count == 0)
+            folders.Children.Add(Note(L("Нет папок с известными размерами файлов.", "No folders with known file lengths.")));
+        _results.Children.Add(ResponsivePair(Card(files), Card(folders)));
+    }
+
+    private static Control ResponsivePair(Control left, Control right)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), RowDefinitions = new RowDefinitions("Auto") };
+        grid.Children.Add(left);
+        grid.Children.Add(right);
+        Grid.SetColumn(right, 1);
+        right.Margin = new Thickness(10, 0, 0, 0);
+        bool compact = false;
+        grid.SizeChanged += (_, e) =>
+        {
+            bool narrow = e.NewSize.Width < 680;
+            if (narrow == compact) return;
+            compact = narrow;
+            grid.ColumnDefinitions = new ColumnDefinitions(narrow ? "*" : "*,*");
+            grid.RowDefinitions = new RowDefinitions(narrow ? "Auto,Auto" : "Auto");
+            Grid.SetColumn(right, narrow ? 0 : 1);
+            Grid.SetRow(right, narrow ? 1 : 0);
+            right.Margin = narrow ? new Thickness(0, 10, 0, 0) : new Thickness(10, 0, 0, 0);
+        };
+        return grid;
+    }
+
+    private static Control PathRow(string relativePath, string size)
+    {
+        var row = new StackPanel { Spacing = 2 };
+        row.Children.Add(Heading(relativePath, 12));
+        row.Children.Add(Note(size));
+        return new Border { Child = row, Padding = new Thickness(6),
+            Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)), CornerRadius = new CornerRadius(5) };
+    }
+
+    private static Border Card(Control child)
+    {
+        var box = new Border
+        {
+            Child = child, Padding = new Thickness(12), CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180))
+        };
+        return box;
+    }
+
+    private static TextBlock Heading(string text, double size) => new()
+    {
+        Text = text, FontSize = size, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap
+    };
+    private static TextBlock Note(string text) => new()
+    {
+        Text = text, TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+    };
+
+    private static string Capacity(long bytes, bool overflow = false)
+    {
+        string[] units = Russian ? ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ", "ЭиБ"]
+            : ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+        double value = bytes;
+        int unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        // Rounded unit display, never claim an exact physical byte count.
+        return $"{(overflow ? "≥ " : "")}{value:0.##} {units[unit]}";
+    }
+
+    private static string Elapsed(TimeSpan elapsed) =>
+        elapsed.TotalMinutes >= 1
+            ? L($"{elapsed.TotalMinutes:0.#} мин", $"{elapsed.TotalMinutes:0.#} min")
+            : L($"{Math.Max(0, elapsed.TotalSeconds):0.#} с", $"{Math.Max(0, elapsed.TotalSeconds):0.#} s");
+
+    private static string EndReason(VolumeTraversalEndReason reason) => reason switch
+    {
+        VolumeTraversalEndReason.Exhausted => L("Доступный обход исчерпан.", "Available traversal exhausted."),
+        VolumeTraversalEndReason.EntryLimit => L("Достигнут лимит записей.", "Entry limit reached."),
+        VolumeTraversalEndReason.TimeLimit => L("Достигнут лимит времени.", "Time limit reached."),
+        VolumeTraversalEndReason.RootUnavailable => L("Корень тома недоступен или не подтверждён.", "Volume root unavailable or not verified."),
+        VolumeTraversalEndReason.BoundaryUnavailable => L("Граница обхода изменилась или недоступна.", "Traversal boundary changed or became unavailable."),
+        _ => L("Причина завершения неизвестна.", "End reason unknown.")
+    };
+
+    private static string CategoryName(VolumeFileClass category) => category switch
+    {
+        VolumeFileClass.SystemLocation => L("Системные пути по имени", "System paths by name"),
+        VolumeFileClass.ApplicationLocation => L("Каталоги программ по имени", "Application paths by name"),
+        VolumeFileClass.DevelopmentLocation => L("Каталоги разработки", "Development paths"),
+        VolumeFileClass.Documents => L("Документы", "Documents"),
+        VolumeFileClass.Images => L("Изображения", "Images"),
+        VolumeFileClass.Video => L("Видео", "Video"),
+        VolumeFileClass.Audio => L("Аудио", "Audio"),
+        VolumeFileClass.Archives => L("Архивы", "Archives"),
+        VolumeFileClass.TemporaryOrLogType => L("Временные / журналы по расширению", "Temporary / log extensions"),
+        VolumeFileClass.Other => L("Прочее", "Other"),
+        _ => L("Неизвестно", "Unknown")
+    };
+}

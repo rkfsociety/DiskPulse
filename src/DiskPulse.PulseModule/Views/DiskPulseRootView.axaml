@@ -38,6 +38,14 @@
                         </StackPanel>
                     </Button>
 
+                    <Button x:Name="VolumeAnalysisNavButton" Classes="nav-btn" Click="VolumeAnalysisNavigation_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <PathIcon Width="15" Height="15" Foreground="{Binding $parent[Button].Foreground}"
+                                      Data="M 1,1 H 15 V 15 H 1 Z M 2,10 H 7 V 2 H 2 Z M 8,2 H 14 V 6 H 8 Z M 8,7 H 14 V 14 H 8 Z M 2,11 H 7 V 14 H 2 Z" />
+                            <TextBlock x:Name="VolumeAnalysisNavLabel" Text="Анализ пространства" VerticalAlignment="Center" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Button>
+
                     <Button x:Name="ProgramsNavButton" Classes="nav-btn" Click="ProgramsNavigation_Click">
                         <StackPanel Orientation="Horizontal" Spacing="10">
                             <PathIcon Width="15" Height="15" Foreground="{Binding $parent[Button].Foreground}"

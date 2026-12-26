@@ -73,8 +73,8 @@ public sealed class RootViewOperationContractTests
     public void ReadOnlyInventory_HasIndependentNavigationInBothHosts()
     {
         var source = Source("DiskPulseRootView.axaml.cs");
-        Assert.Contains("HomeNavButton, VolumeInventoryNavButton, ProgramsNavButton", source);
-        var navigation = Section(source, "private void VolumeInventoryNavigation_Click", "private void ProgramsNavigation_Click");
+        Assert.Contains("HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton, ProgramsNavButton", source);
+        var navigation = Section(source, "private void VolumeInventoryNavigation_Click", "private void VolumeAnalysisNavigation_Click");
         Assert.Contains("ShowSubView(new VolumeInventoryView());", navigation);
         Assert.DoesNotContain("_selectedDrives =", navigation);
         Assert.DoesNotContain("_scanService", navigation);
@@ -90,6 +90,18 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("_activeMappingRead?.Cancel()", source);
         Assert.DoesNotContain("DeleteAsync", source);
         Assert.DoesNotContain("_selectedDrives", source);
+    }
+
+    [Fact]
+    public void SpaceAnalysis_HasDedicatedNavigationAndDisposesRetainedView()
+    {
+        var source = Source("DiskPulseRootView.axaml.cs");
+        Assert.Contains("HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton", source);
+        var navigation = Section(source, "private void VolumeAnalysisNavigation_Click", "private void ProgramsNavigation_Click");
+        Assert.Contains("_analysisView ??= new VolumeAnalysisView();", navigation);
+        Assert.Contains("ShowSubView(_analysisView);", navigation);
+        Assert.Contains("_analysisView?.DisposeResources();", source);
+        Assert.DoesNotContain("_scanService", navigation);
     }
 
     [Fact]
