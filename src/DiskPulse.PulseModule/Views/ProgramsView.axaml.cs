@@ -22,6 +22,8 @@ public partial class ProgramsView : UserControl
     private CancellationTokenSource? _loadCts;
     private bool _isLoading;
     private bool _isUninstalling;
+    private bool _disposed;
+    private readonly ModuleOperationAdmission _admission = new();
 
     public ProgramsView()
     {
@@ -31,8 +33,9 @@ public partial class ProgramsView : UserControl
         _searchDebounceTimer.Tick += SearchDebounceTimer_Tick;
     }
 
-    public ProgramsView(IPulseHostContext hostContext)
+    public ProgramsView(IPulseHostContext hostContext, ModuleOperationAdmission? admission = null)
     {
+        _admission = admission ?? new ModuleOperationAdmission();
         InitializeComponent();
         _hostContext = hostContext;
         _uninstallService = new ProgramUninstallService(_programsService, _residualService);
@@ -47,6 +50,7 @@ public partial class ProgramsView : UserControl
 
     public void DisposeResources()
     {
+        _disposed = true;
         _searchDebounceTimer.Stop();
         _searchDebounceTimer.Tick -= SearchDebounceTimer_Tick;
         _loadCts?.Cancel();
@@ -225,7 +229,18 @@ public partial class ProgramsView : UserControl
         UninstallCommandBox.Text = string.IsNullOrWhiteSpace(selected.UninstallString) ? "—" : selected.UninstallString;
         OpenFolderButton.IsEnabled = !_isUninstalling && !string.IsNullOrWhiteSpace(selected.InstallLocation) && Directory.Exists(selected.InstallLocation);
         ScanResidualsButton.IsEnabled = !_isUninstalling;
-        UninstallButton.IsEnabled = !_isUninstalling && (!string.IsNullOrWhiteSpace(selected.UninstallString) || !string.IsNullOrWhiteSpace(selected.PackageId));
+        RefreshAdmission();
+    }
+
+    public void RefreshAdmission()
+    {
+        if (_disposed) return;
+        var selected = (ProgramsList.SelectedItem as ProgramRow)?.Program;
+        UninstallButton.IsEnabled = !_isUninstalling && _admission.CanMutate && selected is not null &&
+            (!string.IsNullOrWhiteSpace(selected.UninstallString) || !string.IsNullOrWhiteSpace(selected.PackageId));
+        UninstallButton.Content = _admission.AnalysisActive ? "Анализ / индекс выполняется" : "Удалить программу";
+        ToolTip.SetTip(UninstallButton, _admission.AnalysisActive
+            ? "Дождитесь завершения анализа или отмените его на вкладке анализа." : null);
     }
 
     private async void OpenFolderButton_Click(object? sender, RoutedEventArgs e)
@@ -281,11 +296,13 @@ public partial class ProgramsView : UserControl
 
     private async Task UninstallSelectedProgramAsync()
     {
-        if (_isUninstalling || ProgramsList.SelectedItem is not ProgramRow { Program: var program })
+        if (_disposed || _isUninstalling || ProgramsList.SelectedItem is not ProgramRow { Program: var program })
         {
             return;
         }
 
+        using var admission = _admission.TryEnterMutation();
+        if (admission is null) return;
         var needsLinuxRootHint = !OperatingSystem.IsWindows() &&
                                  !string.IsNullOrWhiteSpace(program.PackageManager) &&
                                  !(program.PackageManager == "flatpak" && program.RegistryScope.Contains("Текущий пользователь", StringComparison.OrdinalIgnoreCase));
@@ -300,7 +317,7 @@ public partial class ProgramsView : UserControl
             confirmText: "Удалить",
             cancelText: "Отмена",
             isDestructive: true);
-        if (!confirmed)
+        if (!confirmed || _disposed)
         {
             return;
         }
@@ -317,28 +334,30 @@ public partial class ProgramsView : UserControl
                 _hostContext.Elevation.RunElevatedHelperAsync,
                 _hostContext.ModuleDataDirectory);
 
+            if (_disposed) return;
             await _hostContext.Dialogs.ShowInfoAsync("Результат удаления", outcome.Message);
 
             var hasRegistryResiduals = OperatingSystem.IsWindows() && outcome.ResidualRegistryEntries.Count > 0;
             if (!outcome.StillInstalled && (outcome.ResidualFiles.Count > 0 || hasRegistryResiduals))
             {
-                await OfferResidualCleanupAsync(program, outcome.ResidualFiles, outcome.ResidualRegistryEntries);
+                await OfferResidualCleanupAsync(program, outcome.ResidualFiles, outcome.ResidualRegistryEntries, alreadyAdmitted: true);
             }
 
-            await LoadProgramsAsync();
+            if (!_disposed) await LoadProgramsAsync();
         }
         finally
         {
             _isUninstalling = false;
-            SetLoadingState(_isLoading);
+            if (!_disposed) SetLoadingState(_isLoading);
         }
     }
 
     private async Task OfferResidualCleanupAsync(
         InstalledProgram program,
         IReadOnlyList<ResidualFile> files,
-        IReadOnlyList<ResidualRegistryEntry> registryEntries)
+        IReadOnlyList<ResidualRegistryEntry> registryEntries, bool alreadyAdmitted = false)
     {
+        if (_disposed) return;
         var registryCount = OperatingSystem.IsWindows() ? registryEntries.Count : 0;
         if (files.Count == 0 && registryCount == 0)
         {
@@ -346,6 +365,12 @@ public partial class ProgramsView : UserControl
             return;
         }
 
+        using var admission = alreadyAdmitted ? null : _admission.TryEnterMutation();
+        if (!alreadyAdmitted && admission is null)
+        {
+            await _hostContext.Dialogs.ShowInfoAsync("Очистка недоступна", "Дождитесь завершения анализа или отмените его на вкладке анализа. Затем повторите поиск остатков.");
+            return;
+        }
         var totalBytes = files.Sum(f => f.Size);
         var message = $"Для «{program.Name}» найдено:\n" +
                       $"• файлов: {files.Count:N0} ({ByteSizeFormatter.Format(totalBytes)})\n" +
@@ -358,7 +383,7 @@ public partial class ProgramsView : UserControl
             confirmText: "Удалить остатки",
             cancelText: "Оставить",
             isDestructive: true);
-        if (!confirmed)
+        if (!confirmed || _disposed)
         {
             return;
         }
@@ -378,7 +403,7 @@ public partial class ProgramsView : UserControl
                 cancelText: "Пропустить",
                 isDestructive: true);
 
-            if (retryElevated)
+            if (retryElevated && !_disposed)
             {
                 var helperResult = await RunElevatedResidualsCleanupAsync(files);
                 if (helperResult is not null)
@@ -397,7 +422,7 @@ public partial class ProgramsView : UserControl
                       (regResult.DeletedEntries > 0 ? $"\nУдалено записей реестра: {regResult.DeletedEntries}" : string.Empty) +
                       (fileResult.SkippedFiles > 0 ? $"\nПропущено файлов: {fileResult.SkippedFiles:N0}" + (string.IsNullOrEmpty(skipNote) ? "" : $" ({skipNote})") : string.Empty);
 
-        await _hostContext.Dialogs.ShowInfoAsync("Очистка остатков завершена", summary);
+        if (!_disposed) await _hostContext.Dialogs.ShowInfoAsync("Очистка остатков завершена", summary);
     }
 
     private async Task<ResidualCleanupResult?> RunElevatedResidualsCleanupAsync(IReadOnlyList<ResidualFile> files)

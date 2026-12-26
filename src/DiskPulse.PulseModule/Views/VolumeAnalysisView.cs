@@ -27,10 +27,10 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly VolumeFileIndexPanel? _indexPanel;
     private CancellationTokenSource? _activeRead;
     private CancellationTokenSource? _activeScan;
-    private bool _attached;
-    private bool _disposed;
+    private readonly RetainedOperationLifetime _lifetime = new();
+    private readonly ModuleOperationAdmission _admission;
+    private readonly TextBlock _admissionNotice = new() { TextWrapping = TextWrapping.Wrap, IsVisible = false };
     private bool _updatingMounts;
-    private bool _reloadOnIndexIdle;
     private long _generation;
     private string? _preferredMount;
 
@@ -45,7 +45,7 @@ public sealed class VolumeAnalysisView : UserControl
 
     public VolumeAnalysisView() : this(null, null, null) { }
 
-    public VolumeAnalysisView(IPulseHostContext hostContext) : this(null, null, hostContext) { }
+    public VolumeAnalysisView(IPulseHostContext hostContext, ModuleOperationAdmission? admission = null) : this(null, null, hostContext, admission) { }
 
     /// <summary>
     /// An optional explicit choice supplied by the inventory view; it must
@@ -53,8 +53,10 @@ public sealed class VolumeAnalysisView : UserControl
     /// </summary>
     public VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount) : this(selectedVolume, selectedMount, null) { }
 
-    private VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount, IPulseHostContext? hostContext)
+    private VolumeAnalysisView(VolumeInventoryEntry? selectedVolume, string? selectedMount, IPulseHostContext? hostContext,
+        ModuleOperationAdmission? admission = null)
     {
+        _admission = admission ?? new ModuleOperationAdmission();
         if (selectedVolume is not null && selectedMount is not null &&
             IsEligibleMount(selectedVolume, selectedMount, OperatingSystem.IsWindows()))
             _preferredMount = Normalize(selectedMount);
@@ -82,6 +84,8 @@ public sealed class VolumeAnalysisView : UserControl
         selection.Children.Add(buttons);
         selection.Children.Add(_progress);
         selection.Children.Add(_status);
+        _admissionNotice.Text = L("Очистка или удаление программы выполняется. Новый анализ и операции снимка недоступны до завершения.", "Cleanup or program removal is running. New analysis and snapshot operations are unavailable until it finishes.");
+        selection.Children.Add(_admissionNotice);
         var content = new StackPanel { Spacing = 14, Margin = new Thickness(0, 0, 0, 4) };
         content.Children.Add(title);
         content.Children.Add(description);
@@ -92,7 +96,7 @@ public sealed class VolumeAnalysisView : UserControl
             // Чтение и очистка не создают новую папку и не запускают обход.
             string dataDirectory = hostContext.ModuleDataDirectory;
             string indexDirectory = Path.Combine(dataDirectory, "file-index");
-            _indexPanel = new VolumeFileIndexPanel(hostContext.Dialogs,
+            _indexPanel = new VolumeFileIndexPanel(hostContext.Dialogs, _admission,
                 (volume, mount, limits, ct) => Task.Run(async () =>
                 {
                     if (ct.IsCancellationRequested) return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Cancelled);
@@ -206,35 +210,27 @@ public sealed class VolumeAnalysisView : UserControl
         };
         AttachedToVisualTree += (_, _) =>
         {
-            if (_disposed) return;
-            _attached = true;
+            // Экземпляр принадлежит корневому виду модуля и сохраняется при
+            // переходе на другую вкладку. Автообновление только при первом входе.
+            bool first = _lifetime.Attach();
             UpdateControls();
-            // Inventory metadata only. File traversal starts exclusively on Click.
-            // Если старый индекс ещё заканчивает отмену, список томов обновим после неё.
-            _reloadOnIndexIdle = _indexPanel?.IsBusy == true;
-            if (!_reloadOnIndexIdle) _ = ReloadVolumesAsync();
+            if (first) _ = ReloadVolumesAsync();
         };
         DetachedFromVisualTree += (_, _) =>
         {
-            _attached = false;
-            _reloadOnIndexIdle = false;
-            _generation++;
-            _activeRead?.Cancel();
-            _activeScan?.Cancel();
-            _results.Children.Clear();
+            // Не отменяем начатый пользователем анализ и не сбрасываем отчёт.
+            _lifetime.Detach();
             UpdateControls();
         };
         UpdateControls();
     }
 
+    public void RefreshAdmission() => UpdateControls();
+
     public void DisposeResources()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _attached = false;
+        if (!_lifetime.Dispose(_activeRead, _activeScan)) return;
         _generation++;
-        _activeRead?.Cancel();
-        _activeScan?.Cancel();
         _indexPanel?.DisposeResources();
         _results.Children.Clear();
         UpdateControls();
@@ -293,28 +289,21 @@ public sealed class VolumeAnalysisView : UserControl
     }
 
     private MountChoice? Selected => _mounts.SelectedItem as MountChoice;
-    private bool Idle => _attached && !_disposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true;
+    private bool Idle => _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true;
 
     private void UpdateControls()
     {
         bool idle = Idle;
         _refresh.IsEnabled = idle;
-        _start.IsEnabled = idle && Selected is not null;
+        _start.IsEnabled = idle && Selected is not null && _admission.CanAnalyze;
+        _admissionNotice.IsVisible = _admission.MutationActive;
         _mounts.IsEnabled = idle;
-        _cancel.IsEnabled = _attached && !_disposed && _activeScan is { IsCancellationRequested: false };
-        _progress.IsVisible = _attached && !_disposed && _activeScan is not null;
-        _indexPanel?.BindSelection(Selected?.Volume, Selected?.Path, idle);
+        _cancel.IsEnabled = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is { IsCancellationRequested: false };
+        _progress.IsVisible = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is not null;
+        _indexPanel?.BindSelection(Selected?.Volume, Selected?.Path, idle && _admission.CanAnalyze);
     }
 
-    private void OnIndexBusyChanged()
-    {
-        UpdateControls();
-        if (_reloadOnIndexIdle && Idle)
-        {
-            _reloadOnIndexIdle = false;
-            _ = ReloadVolumesAsync();
-        }
-    }
+    private void OnIndexBusyChanged() => UpdateControls();
 
     private async Task ReloadVolumesAsync()
     {
@@ -332,7 +321,7 @@ public sealed class VolumeAnalysisView : UserControl
         try
         {
             var snapshot = await Task.Run(() => _inventory.Read(cts.Token), cts.Token);
-            if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation) return;
+            if (!_lifetime.CanPublish(_activeRead, cts) || generation != _generation) return;
             bool windows = OperatingSystem.IsWindows();
             if (!windows && !OperatingSystem.IsLinux())
             {
@@ -363,7 +352,7 @@ public sealed class VolumeAnalysisView : UserControl
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception)
         {
-            if (_attached && !_disposed && !cts.IsCancellationRequested)
+            if (_lifetime.CanPublish(_activeRead, cts))
                 _status.Text = L("Не удалось получить сведения. Повторите проверку.", "Volume metadata is unavailable. Try again.");
         }
         finally
@@ -371,31 +360,31 @@ public sealed class VolumeAnalysisView : UserControl
             if (ReferenceEquals(_activeRead, cts)) _activeRead = null;
             _updatingMounts = false;
             UpdateControls();
-            if (_attached && !_disposed && generation != _generation) _ = ReloadVolumesAsync();
         }
     }
 
     private async Task StartAnalysisAsync()
     {
         if (!Idle || Selected is not { } choice) return;
+        using var admission = _admission.TryEnterAnalysis();
+        if (admission is null) return;
         long generation = ++_generation;
         using var cts = new CancellationTokenSource();
         _activeScan = cts;
-        // A new run or cancellation must never leave the old report looking current.
-        _results.Children.Clear();
-        _status.Text = L("Чтение метаданных. Общий объём обхода заранее неизвестен.", "Reading metadata. The total traversal size is not known in advance.");
-        UpdateControls();
         try
         {
+            // A new run or cancellation must never leave the old report looking current.
+            _results.Children.Clear();
+            _status.Text = L("Чтение метаданных. Общий объём обхода заранее неизвестен.", "Reading metadata. The total traversal size is not known in advance.");
+            UpdateControls();
             var progress = new Progress<VolumeAnalysisProgress>(observed =>
             {
-                if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation
-                    || !ReferenceEquals(_activeScan, cts)) return;
+                if (!_lifetime.CanPublish(_activeScan, cts) || generation != _generation) return;
                 _status.Text = L($"Наблюдалось файлов: {observed.ObservedFiles:N0} · папок: {observed.ObservedDirectories:N0} · логически: {Capacity(observed.LogicalBytesByName, observed.LogicalSizeOverflow)} (итог неизвестен)",
                     $"Observed files: {observed.ObservedFiles:N0} · folders: {observed.ObservedDirectories:N0} · logical: {Capacity(observed.LogicalBytesByName, observed.LogicalSizeOverflow)} (total unknown)");
             });
             var result = await _analysis.AnalyzeAsync(choice.Path, cancellationToken: cts.Token, progress: progress);
-            if (!_attached || _disposed || cts.IsCancellationRequested || generation != _generation) return;
+            if (!_lifetime.CanPublish(_activeScan, cts) || generation != _generation) return;
             RenderResult(result, choice.Path);
             _status.Text = result.IsPartial
                 ? L("Обход завершён с ограничениями. Показаны только полученные сведения.", "Traversal ended with limitations. Only observed data is shown.")
@@ -403,24 +392,24 @@ public sealed class VolumeAnalysisView : UserControl
         }
         catch (VolumeAnalysisBusyException)
         {
-            if (_attached && !_disposed && generation == _generation)
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) && generation == _generation)
                 _status.Text = L("Анализ уже выполняется в другом экземпляре DiskPulse.", "A volume analysis is already running in another DiskPulse instance.");
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            if (_attached && !_disposed && generation == _generation)
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) && generation == _generation)
                 _status.Text = L("Анализ отменён. Неполный отчёт не сохранён.", "Analysis cancelled. No incomplete report was saved.");
         }
         catch (Exception)
         {
-            if (_attached && !_disposed && generation == _generation)
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) && generation == _generation)
                 _status.Text = L("Не удалось выполнить анализ. Проверьте доступность тома.", "Analysis unavailable. Check that the volume is still accessible.");
         }
         finally
         {
             if (ReferenceEquals(_activeScan, cts)) _activeScan = null;
+            admission.Dispose();
             UpdateControls();
-            if (_attached && !_disposed && generation != _generation) _ = ReloadVolumesAsync();
         }
     }
 

@@ -37,7 +37,11 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly StackPanel _rows = new() { Spacing = 5 };
     private readonly ScrollViewer _scroll;
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
+    private readonly RetainedOperationLifetime _lifetime = new();
+    private readonly ModuleOperationAdmission _admission;
+    private IDisposable? _admissionLease;
     private CancellationTokenSource? _active;
+    private bool _awaitingConfirmation;
     private VolumeInventoryEntry? _volume;
     private string? _mount;
     private VolumeFileIndexDescriptor? _descriptor;
@@ -49,7 +53,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private VolumeFileClass? _category;
     private int _offset;
     private long _total;
-    private bool _canOperate, _attached, _disposed;
+    private bool _canOperate;
 
     public bool IsBusy => _active is not null;
     public event Action? BusyChanged;
@@ -57,7 +61,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private static bool Russian => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
     private static string L(string ru, string en) => Russian ? ru : en;
 
-    public VolumeFileIndexPanel(IPulseDialogService dialogs,
+    public VolumeFileIndexPanel(IPulseDialogService dialogs, ModuleOperationAdmission admission,
         Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
         Func<VolumeInventoryEntry, string, string, VolumeFileIndexSearchFilter, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
@@ -69,6 +73,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<CancellationToken, Task<string>> clear)
     {
         _dialogs = dialogs;
+        _admission = admission;
         _save = save;
         _search = search;
         _browse = browse;
@@ -186,8 +191,14 @@ internal sealed class VolumeFileIndexPanel : UserControl
             e.Handled = true;
             _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
         };
-        AttachedToVisualTree += (_, _) => { _attached = true; UpdateControls(); };
-        DetachedFromVisualTree += (_, _) => { _attached = false; _active?.Cancel(); ResetResults(); _status.Text = ""; UpdateControls(); };
+        AttachedToVisualTree += (_, _) => { _lifetime.Attach(); UpdateControls(); };
+        DetachedFromVisualTree += (_, _) =>
+        {
+            // До подтверждения закрытие вкладки отменяет запрос. Начатый
+            // подтверждённый обход или поиск сохраняет результат в модуле.
+            _lifetime.Detach(_awaitingConfirmation ? _active : null);
+            UpdateControls();
+        };
         UpdateControls();
     }
 
@@ -210,13 +221,12 @@ internal sealed class VolumeFileIndexPanel : UserControl
 
     public void DisposeResources()
     {
-        _disposed = true;
-        _active?.Cancel();
+        if (!_lifetime.Dispose(_active)) return;
         ResetResults();
         UpdateControls();
     }
 
-    private bool Ready => _attached && !_disposed && _canOperate && !IsBusy;
+    private bool Ready => _lifetime.IsAttached && !_lifetime.IsDisposed && _canOperate && !IsBusy && _admission.CanAnalyze;
     private bool CanSelect => Ready && _volume is not null && _mount is not null &&
         VolumeCapacityHistoryService.TryGetVolumeKey(_volume, out _);
 
@@ -252,32 +262,59 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
         _query.IsEnabled = CanSelect;
         _clearIndex.IsEnabled = Ready;
-        _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
-        _progress.IsVisible = IsBusy && _attached && !_disposed;
+        _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _lifetime.IsAttached && !_lifetime.IsDisposed;
+        _progress.IsVisible = IsBusy && _lifetime.IsAttached && !_lifetime.IsDisposed;
         bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || _category.HasValue || (CurrentSearchFilter == _lastSearchFilter && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal)));
         _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
         _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
     }
 
-    private CancellationTokenSource Begin()
+    private CancellationTokenSource? Begin(bool awaitingConfirmation = false)
     {
+        if (!Ready) return null;
+        var lease = _admission.TryEnterAnalysis();
+        if (lease is null) return null;
         var cts = new CancellationTokenSource();
+        _admissionLease = lease;
         _active = cts;
-        UpdateControls();
-        BusyChanged?.Invoke();
-        return cts;
+        _awaitingConfirmation = awaitingConfirmation;
+        try
+        {
+            UpdateControls();
+            BusyChanged?.Invoke();
+            return cts;
+        }
+        catch
+        {
+            _active = null;
+            _awaitingConfirmation = false;
+            _admissionLease = null;
+            try { lease.Dispose(); }
+            finally { cts.Dispose(); }
+            throw;
+        }
     }
 
-    private bool CanPublish(CancellationTokenSource cts) =>
-        _attached && !_disposed && ReferenceEquals(_active, cts) && !cts.IsCancellationRequested;
+    private bool CanPublish(CancellationTokenSource cts) => _lifetime.CanPublish(_active, cts);
+
+    private bool AcceptConfirmation(bool yes, CancellationTokenSource cts)
+    {
+        if (!yes || !_awaitingConfirmation || !_lifetime.CanAcceptConfirmation(_active, cts)) return false;
+        _awaitingConfirmation = false;
+        return true;
+    }
 
     private void End(CancellationTokenSource cts)
     {
         if (ReferenceEquals(_active, cts))
         {
-            if (_attached && !_disposed && cts.IsCancellationRequested)
+            if (!_lifetime.IsDisposed && cts.IsCancellationRequested)
                 _status.Text = L("Операция отменена. Для проверки снимка снова нажмите поиск.", "Operation cancelled. Search again to check the snapshot.");
             _active = null;
+            _awaitingConfirmation = false;
+            var lease = _admissionLease;
+            _admissionLease = null;
+            lease?.Dispose();
         }
         cts.Dispose();
         UpdateControls();
@@ -305,14 +342,14 @@ internal sealed class VolumeFileIndexPanel : UserControl
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount ||
             VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not { } limits) return;
         // Фиксируем пределы до диалога, чтобы исполнение соответствовало подтверждению.
-        var cts = Begin();
+        if (Begin(awaitingConfirmation: true) is not { } cts) return;
         try
         {
             bool yes = await _dialogs.ConfirmAsync(L("Сохранить локальный снимок", "Save local snapshot"),
                 L($"Предел нового снимка: {limits.MaxRecords:N0} записей, {limits.MaxBytes / (1024 * 1024):N0} МиБ. Имена и относительные пути выбранного тома будут записаны локально. Новый готовый снимок заменит предыдущий, даже если он от другого тома. Файлы пользователя не удаляются. Продолжить?",
                   $"New snapshot limit: {limits.MaxRecords:N0} records, {limits.MaxBytes / (1024 * 1024):N0} MiB. Names and relative paths from the selected volume will be saved locally. A new finished snapshot replaces the previous one, even for another volume. User files are not deleted. Continue?"),
                 L("Создать снимок", "Create snapshot"), L("Отмена", "Cancel"), false, cts.Token);
-            if (!yes || !CanPublish(cts)) return;
+            if (!AcceptConfirmation(yes, cts)) return;
             ResetResults();
             _status.Text = L("Идёт ограниченный обход и запись снимка…", "Scanning within limits and writing the snapshot…");
             var result = await _save(volume, mount, limits, cts.Token);
@@ -328,7 +365,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task SearchAsync(int offset, string query, VolumeFileIndexSearchFilter? filter, VolumeFileIndexDescriptor? expected)
     {
         if (!CanSelect || filter is not { } selectedFilter || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -370,7 +407,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ShowCategoriesAsync()
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -409,7 +446,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ReadCategoryAsync(int offset, VolumeFileClass category, VolumeFileIndexDescriptor expected)
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -443,7 +480,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ShowLargestFilesAsync()
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -470,7 +507,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ShowSizeCandidatesAsync()
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -511,7 +548,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ReadSameSizeAsync(int offset, long length, VolumeFileIndexDescriptor expected)
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -554,7 +591,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task BrowseAsync(int offset, string folder, VolumeFileIndexDescriptor? expected)
     {
         if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
-        var cts = Begin();
+        if (Begin() is not { } cts) return;
         try
         {
             ResetResults();
@@ -648,14 +685,14 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private async Task ClearSnapshotAsync()
     {
         if (!Ready) return;
-        var cts = Begin();
+        if (Begin(awaitingConfirmation: true) is not { } cts) return;
         try
         {
             bool yes = await _dialogs.ConfirmAsync(L("Удалить локальный снимок", "Clear local snapshot"),
                 L("Будут удалены только сохранённый индекс DiskPulse и его временный файл, не файлы на томах. Это нельзя отменить.",
                   "Only the DiskPulse saved index and its temporary file will be removed, not files on volumes. This cannot be undone."),
                 L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), true, cts.Token);
-            if (!yes || !CanPublish(cts)) return;
+            if (!AcceptConfirmation(yes, cts)) return;
             ResetResults();
             var message = await _clear(cts.Token);
             if (CanPublish(cts)) _status.Text = message;

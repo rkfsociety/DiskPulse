@@ -133,10 +133,37 @@ public sealed class RootViewOperationContractTests
         var source = Source("DiskPulseRootView.axaml.cs");
         Assert.Contains("HomeNavButton, VolumeInventoryNavButton, VolumeAnalysisNavButton", source);
         var navigation = Section(source, "private void VolumeAnalysisNavigation_Click", "private void ProgramsNavigation_Click");
-        Assert.Contains("_analysisView ??= new VolumeAnalysisView(_hostContext);", navigation);
+        Assert.Contains("_analysisView ??= new VolumeAnalysisView(_hostContext, _admission);", navigation);
         Assert.Contains("ShowSubView(_analysisView);", navigation);
         Assert.Contains("_analysisView?.DisposeResources();", source);
         Assert.DoesNotContain("_scanService", navigation);
+    }
+
+    [Fact]
+    public void ModuleAdmission_BlocksConflictingMutationWithoutBlockingNavigation()
+    {
+        var root = Source("DiskPulseRootView.axaml.cs");
+        var clean = Section(root, "private async Task RunCleanAsync()", "private async Task PrepareAndRunCleanAsync(");
+        Assert.Contains("using var admission = _admission.TryEnterMutation();", clean);
+        Assert.Contains("if (admission is null) return;", clean);
+        Assert.True(clean.IndexOf("_admission.TryEnterMutation()", StringComparison.Ordinal) <
+                    clean.IndexOf("_cleanupPreparation = preparation;", StringComparison.Ordinal));
+        var nav = Section(root, "private void VolumeAnalysisNavigation_Click", "private void HistoryNavigation_Click");
+        Assert.Contains("_analysisView ??= new VolumeAnalysisView(_hostContext, _admission);", nav);
+        Assert.Contains("_programsView ??= new ProgramsView(_hostContext, _admission);", nav);
+        Assert.DoesNotContain("_admission.CanMutate", nav);
+        Assert.Contains("_admission.Changed -= RefreshOperationAdmission;", root);
+        Assert.Contains("GetIncludedCount(result) > 0 && _admission.CanMutate", root);
+        string program = Source("ProgramsView.axaml.cs");
+        var uninstall = Section(program, "private async Task UninstallSelectedProgramAsync()", "private async Task OfferResidualCleanupAsync(");
+        Assert.True(uninstall.IndexOf("_admission.TryEnterMutation()", StringComparison.Ordinal) <
+                    uninstall.IndexOf("_hostContext.Dialogs.ConfirmAsync(", StringComparison.Ordinal));
+        Assert.Contains("alreadyAdmitted: true", uninstall);
+        var residual = Section(program, "private async Task OfferResidualCleanupAsync(", "private async Task<ResidualCleanupResult?>");
+        Assert.Contains("alreadyAdmitted ? null : _admission.TryEnterMutation()", residual);
+        Assert.True(residual.IndexOf("_admission.TryEnterMutation()", StringComparison.Ordinal) <
+                    residual.IndexOf("_hostContext.Dialogs.ConfirmAsync(", StringComparison.Ordinal));
+        Assert.Contains("if (!confirmed || _disposed)", residual);
     }
 
     [Fact]

@@ -20,6 +20,7 @@ public partial class DiskPulseRootView : UserControl
     private readonly bool _isStandaloneHost;
     private readonly IStorageVolumeService _storageService = PlatformServices.CreateStorageVolumeService();
     private readonly CleanerScanService _scanService = new();
+    private readonly ModuleOperationAdmission _admission = new();
     private readonly DiskUsageService _diskUsageService;
     private readonly CleanerSettingsService _settingsService;
     private readonly CleanupPolicyService _policyService;
@@ -109,6 +110,7 @@ public partial class DiskPulseRootView : UserControl
         _ringAnimationTimer.Tick += RingAnimationTimer_Tick;
 
         InitializeHeaderAndState();
+        _admission.Changed += RefreshOperationAdmission;
         KeyDown += RootView_KeyDown;
     }
 
@@ -116,6 +118,7 @@ public partial class DiskPulseRootView : UserControl
     {
         if (_disposed) return;
         _disposed = true;
+        _admission.Changed -= RefreshOperationAdmission;
         _ringAnimationTimer.Stop();
         _ringAnimationTimer.Tick -= RingAnimationTimer_Tick;
         // Владелец операции освобождает CTS в finally после завершения чтения.
@@ -435,7 +438,7 @@ public partial class DiskPulseRootView : UserControl
     {
         if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(VolumeAnalysisNavButton);
-        _analysisView ??= new VolumeAnalysisView(_hostContext);
+        _analysisView ??= new VolumeAnalysisView(_hostContext, _admission);
         ShowSubView(_analysisView);
     }
 
@@ -443,7 +446,7 @@ public partial class DiskPulseRootView : UserControl
     {
         if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(ProgramsNavButton);
-        _programsView ??= new ProgramsView(_hostContext);
+        _programsView ??= new ProgramsView(_hostContext, _admission);
         ShowSubView(_programsView);
     }
 
@@ -702,6 +705,8 @@ public partial class DiskPulseRootView : UserControl
             return;
         }
 
+        using var admission = _admission.TryEnterMutation();
+        if (admission is null) return;
         var preparation = new object();
         _cleanupPreparation = preparation;
         UpdateActionButtons();
@@ -948,12 +953,27 @@ public partial class DiskPulseRootView : UserControl
         UserTempSubtitle.Text = WindowsTempSubtitle.Text = RecycleBinSubtitle.Text = "Требуется проверка";
     }
 
+    private void RefreshOperationAdmission()
+    {
+        if (_disposed) return;
+        UpdateActionButtons();
+        string label = VolumeAnalysisView.NavigationLabel + (_admission.AnalysisActive ? " · …" : "");
+        VolumeAnalysisNavLabel.Text = label;
+        if (_embeddedNavButtons.TryGetValue(VolumeAnalysisNavButton, out var analysisButton))
+            analysisButton.Content = label;
+        _analysisView?.RefreshAdmission();
+        _programsView?.RefreshAdmission();
+    }
+
     private void UpdateActionButtons()
     {
         var result = _lastScanResult;
         ScanButton.IsEnabled = !_isBusy && !_preparingCleanup;
         DriveButton.IsEnabled = !_isBusy && !_preparingCleanup;
-        CleanButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null && GetIncludedCount(result) > 0;
+        CleanButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null && GetIncludedCount(result) > 0 && _admission.CanMutate;
+        CleanButton.Content = _admission.AnalysisActive ? "Анализ / индекс выполняется" : "Очистить выбранное";
+        ToolTip.SetTip(CleanButton, _admission.AnalysisActive
+            ? "Дождитесь завершения анализа или отмените его на вкладке анализа." : null);
         DetailsButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null &&
             result.UserTempFiles.Count + result.WindowsTempFiles.Count + result.DevCacheFilesOrEmpty.Count > 0;
     }
