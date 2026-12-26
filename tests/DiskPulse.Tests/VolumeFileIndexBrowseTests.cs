@@ -510,6 +510,108 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Null(corrupt.Pair);
     }
 
+    [Fact]
+    public async Task FilteredSearchCombinesTextKindAndInclusiveBinarySizeLimits()
+    {
+        const long mib = 1024L * 1024;
+        const long gib = 1024 * mib;
+        await Save([Dir("Data"), Dir("Data/sub"), Dir("other"),
+            FileRow("Data/zero.bin", 0), FileRow("Data/small.bin", 100 * mib - 1),
+            FileRow("Data/100.bin", 100 * mib), FileRow("Data/1g-under.bin", gib - 1),
+            FileRow("Data/1g.bin", gib), FileRow("Data/10g-under.bin", 10 * gib - 1),
+            FileRow("Data/10g.bin", 10 * gib), FileRow("other/huge.bin", 20 * gib)]);
+        Task<VolumeFileIndexSearchResult> Query(VolumeFileIndexSearchFilter filter, string text = "data/") =>
+            Service.SearchFilteredPageAsync(Entry(), Mount, Inventory, text, filter, 100, 0);
+        var folders = await Query(VolumeFileIndexSearchFilter.Folders);
+        Assert.Equal("Data/sub", Assert.Single(folders.Matches).RelativePath);
+        var files = await Query(VolumeFileIndexSearchFilter.Files);
+        Assert.Equal(7L, files.TotalMatches);
+        Assert.Contains(files.Matches, item => item.LogicalBytes == 0);
+        Assert.Equal(5L, (await Query(VolumeFileIndexSearchFilter.FilesAtLeast100MiB)).TotalMatches);
+        var big = await Query(VolumeFileIndexSearchFilter.FilesAtLeast1GiB, @"DATA\");
+        Assert.Equal(3L, big.TotalMatches);
+        Assert.Equal(new[] { "Data/1g.bin", "Data/10g-under.bin", "Data/10g.bin" },
+            big.Matches.Select(x => x.RelativePath));
+        Assert.Equal("Data/10g.bin", Assert.Single(
+            (await Query(VolumeFileIndexSearchFilter.FilesAtLeast10GiB)).Matches).RelativePath);
+        Assert.Equal(2L, (await Query(VolumeFileIndexSearchFilter.FilesAtLeast10GiB, "")).TotalMatches);
+        var unchanged = await Service.SearchPageAsync(Entry(), Mount, Inventory, "data/", 100, 0);
+        var all = await Query(VolumeFileIndexSearchFilter.Any);
+        Assert.Equal(unchanged.TotalMatches, all.TotalMatches);
+        Assert.Equal(unchanged.Snapshot, all.Snapshot);
+        Assert.Equal(unchanged.Matches.ToArray(), all.Matches.ToArray());
+    }
+
+    [Fact]
+    public async Task FilteredSearchCountsAllObservedMatchesAcrossPagesAndKeepsPartialStatus()
+    {
+        const long gib = 1024L * 1024 * 1024;
+        await Save([Dir("Files"), FileRow("Files/a", gib), FileRow("Files/small", 10),
+            FileRow("Files/b", 2 * gib), FileRow("Files/c", 3 * gib)], VolumeTraversalEndReason.EntryLimit);
+        var first = await Service.SearchFilteredPageAsync(Entry(), Mount, Inventory, "files/",
+            VolumeFileIndexSearchFilter.FilesAtLeast1GiB, 2, 0);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, first.Status);
+        Assert.False(first.Snapshot!.Complete);
+        Assert.Equal(3L, first.TotalMatches);
+        Assert.True(first.MoreMatches);
+        Assert.Equal(new[] { "Files/a", "Files/b" }, first.Matches.Select(x => x.RelativePath));
+        var last = await Service.SearchFilteredPageAsync(Entry(), Mount, Inventory, "files/",
+            VolumeFileIndexSearchFilter.FilesAtLeast1GiB, 2, 2);
+        Assert.Equal(first.Snapshot, last.Snapshot);
+        Assert.Equal(2L, last.Offset);
+        Assert.Equal(3L, last.TotalMatches);
+        Assert.Equal("Files/c", Assert.Single(last.Matches).RelativePath);
+        Assert.False(last.MoreMatches);
+        var none = await Service.SearchFilteredPageAsync(Entry(), Mount, Inventory, "",
+            VolumeFileIndexSearchFilter.FilesAtLeast10GiB, 2, 0);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, none.Status);
+        Assert.Empty(none.Matches);
+        Assert.Equal(0L, none.TotalMatches);
+    }
+
+    [Fact]
+    public async Task FilteredSearchRejectsInvalidFilterBeforeReadAndWithholdsCancelledOrCorruptMatches()
+    {
+        const long gib = 1024L * 1024 * 1024;
+        int reads = 0;
+        VolumeInventorySnapshot CountReads(CancellationToken token)
+        {
+            reads++;
+            return Inventory(token);
+        }
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+        {
+            _ = Service.SearchFilteredPageAsync(Entry(), Mount,
+                CountReads, "", (VolumeFileIndexSearchFilter)99, 100, 0);
+        });
+        Assert.Equal(0, reads);
+        await Save([FileRow("a", gib), FileRow("b", 2 * gib)]);
+        var mismatch = await Service.SearchFilteredPageAsync(Entry(), Mount, _ =>
+            new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true), "",
+            VolumeFileIndexSearchFilter.FilesAtLeast1GiB, 100, 0);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, mismatch.Status);
+        Assert.Empty(mismatch.Matches);
+        Assert.Null(mismatch.Snapshot);
+        using var cts = new CancellationTokenSource();
+        reads = 0;
+        var cancelled = await Service.SearchFilteredPageAsync(Entry(), Mount, _ =>
+        {
+            if (++reads == 2) cts.Cancel();
+            return Inventory(CancellationToken.None);
+        }, "", VolumeFileIndexSearchFilter.FilesAtLeast1GiB, 100, 0, cts.Token);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Empty(cancelled.Matches);
+        Assert.Null(cancelled.Snapshot);
+        var data = File.ReadAllBytes(Primary);
+        data[^1] ^= 0x80;
+        File.WriteAllBytes(Primary, data);
+        var corrupt = await Service.SearchFilteredPageAsync(Entry(), Mount, Inventory, "",
+            VolumeFileIndexSearchFilter.FilesAtLeast1GiB, 100, 0);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, corrupt.Status);
+        Assert.Empty(corrupt.Matches);
+        Assert.Null(corrupt.Snapshot);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);

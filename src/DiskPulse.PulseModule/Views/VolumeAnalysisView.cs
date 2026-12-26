@@ -100,13 +100,13 @@ public sealed class VolumeAnalysisView : UserControl
                         return new VolumeFileIndexWriteResult(VolumeFileIndexStatus.Unavailable);
                     return await index.BuildFromVolumeAsync(volume, mount, consentToPersistRelativePaths: true, indexLimits: limits, cancellationToken: ct);
                 }, ct),
-                (volume, mount, query, offset, pageSize, ct) => Task.Run(async () =>
+                (volume, mount, query, filter, offset, pageSize, ct) => Task.Run(async () =>
                 {
                     var folderState = ExistingIndexDirectory(indexDirectory);
                     if (folderState is not null)
                         return new VolumeFileIndexSearchResult(folderState.Value, null, [], 0);
                     var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
-                    return await index.SearchVolumeAsync(volume, mount, query, maxResults: pageSize, offset: offset, cancellationToken: ct);
+                    return await index.SearchVolumeFilteredAsync(volume, mount, query, filter, maxResults: pageSize, offset: offset, cancellationToken: ct);
                 }, ct),
                 (volume, mount, folder, offset, pageSize, ct) => Task.Run(async () =>
                 {

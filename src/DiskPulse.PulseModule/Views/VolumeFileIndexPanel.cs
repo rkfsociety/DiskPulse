@@ -19,7 +19,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private const int PageSize = 100;
     private readonly IPulseDialogService _dialogs;
     private readonly Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
-    private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
+    private readonly Func<VolumeInventoryEntry, string, string, VolumeFileIndexSearchFilter, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> _sizeCandidates;
     private readonly Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _sameSizePage;
@@ -27,6 +27,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
     private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new();
     private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox _searchFilter = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
     private readonly TextBlock _status = Note(""), _range = Note(""), _folderText = Note("");
     private readonly StackPanel _folderNavigation = new() { Spacing = 3, IsVisible = false };
@@ -38,6 +39,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private string? _mount;
     private VolumeFileIndexDescriptor? _descriptor;
     private string _lastQuery = "";
+    private VolumeFileIndexSearchFilter _lastSearchFilter;
     private string _folder = "";
     private bool _browseMode;
     private long? _sameSize;
@@ -53,7 +55,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
 
     public VolumeFileIndexPanel(IPulseDialogService dialogs,
         Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
-        Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
+        Func<VolumeInventoryEntry, string, string, VolumeFileIndexSearchFilter, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> sizeCandidates,
         Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
@@ -83,6 +85,10 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _previous.Content = L("Назад", "Previous");
         _next.Content = L("Далее", "Next");
         _query.Watermark = L("Имя файла или часть пути", "File name or part of path");
+        _searchFilter.ItemsSource = Enum.GetValues<VolumeFileIndexSearchFilter>().Select(SearchFilterLabel).ToArray();
+        _searchFilter.SelectedIndex = 0;
+        Avalonia.Automation.AutomationProperties.SetName(_searchFilter,
+            L("Фильтр записей снимка", "Snapshot record filter"));
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
         foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups })
         {
@@ -93,6 +99,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         foreach (var button in new[] { _build, _clearIndex, _cancel }) actions.Children.Add(button);
         var queryBar = new StackPanel { Spacing = 5 };
         queryBar.Children.Add(_query);
+        queryBar.Children.Add(_searchFilter);
         var queryActions = new WrapPanel { Orientation = Orientation.Horizontal };
         queryActions.Children.Add(_find);
         queryActions.Children.Add(_browseRoot);
@@ -136,7 +143,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         };
         _build.Click += (_, _) => _ = CreateSnapshotAsync();
         _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
-        _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
+        _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
         _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
         _candidateGroups.Click += (_, _) => _ = ShowSizeCandidatesAsync();
         _up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor);
@@ -145,11 +152,23 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _cancel.Click += (_, _) => { _active?.Cancel(); UpdateControls(); };
         _preset.SelectionChanged += (_, _) => UpdateControls();
         _query.TextChanged += (_, _) => UpdateControls();
+        _searchFilter.SelectionChanged += (_, _) =>
+        {
+            // Старые страницы текстового поиска не относятся к новому фильтру.
+            // Навигация по папкам и по групповому размеру от фильтра независима.
+            if (_descriptor is not null && !_browseMode && !_sameSize.HasValue &&
+                CurrentSearchFilter != _lastSearchFilter)
+            {
+                ResetResults();
+                _status.Text = L("Фильтр изменён. Нажмите «Найти в снимке».", "Filter changed. Select Search snapshot.");
+            }
+            UpdateControls();
+        };
         _query.KeyDown += (_, e) =>
         {
             if (e.Key != Key.Enter || !CanSelect) return;
             e.Handled = true;
-            _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
+            _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
         };
         AttachedToVisualTree += (_, _) => { _attached = true; UpdateControls(); };
         DetachedFromVisualTree += (_, _) => { _attached = false; _active?.Cancel(); ResetResults(); _status.Text = ""; UpdateControls(); };
@@ -185,11 +204,31 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private bool CanSelect => Ready && _volume is not null && _mount is not null &&
         VolumeCapacityHistoryService.TryGetVolumeKey(_volume, out _);
 
+    private VolumeFileIndexSearchFilter? CurrentSearchFilter
+    {
+        get
+        {
+            var value = (VolumeFileIndexSearchFilter)_searchFilter.SelectedIndex;
+            return Enum.IsDefined(value) ? value : null;
+        }
+    }
+
+    private static string SearchFilterLabel(VolumeFileIndexSearchFilter filter) => filter switch
+    {
+        VolumeFileIndexSearchFilter.Files => L("Только файлы", "Files only"),
+        VolumeFileIndexSearchFilter.Folders => L("Только папки", "Folders only"),
+        VolumeFileIndexSearchFilter.FilesAtLeast100MiB => L("Файлы ≥ 100 МиБ", "Files ≥ 100 MiB"),
+        VolumeFileIndexSearchFilter.FilesAtLeast1GiB => L("Файлы ≥ 1 ГиБ", "Files ≥ 1 GiB"),
+        VolumeFileIndexSearchFilter.FilesAtLeast10GiB => L("Файлы ≥ 10 ГиБ", "Files ≥ 10 GiB"),
+        _ => L("Все записи", "All records")
+    };
+
     private void UpdateControls()
     {
         _preset.IsEnabled = CanSelect;
         _build.IsEnabled = CanSelect && VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not null;
-        _find.IsEnabled = CanSelect;
+        _searchFilter.IsEnabled = CanSelect;
+        _find.IsEnabled = CanSelect && CurrentSearchFilter.HasValue;
         _browseRoot.IsEnabled = CanSelect;
         _candidateGroups.IsEnabled = CanSelect;
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
@@ -197,7 +236,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _clearIndex.IsEnabled = Ready;
         _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
         _progress.IsVisible = IsBusy && _attached && !_disposed;
-        bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal));
+        bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || (CurrentSearchFilter == _lastSearchFilter && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal)));
         _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
         _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
     }
@@ -267,15 +306,15 @@ internal sealed class VolumeFileIndexPanel : UserControl
         finally { End(cts); }
     }
 
-    private async Task SearchAsync(int offset, string query, VolumeFileIndexDescriptor? expected)
+    private async Task SearchAsync(int offset, string query, VolumeFileIndexSearchFilter? filter, VolumeFileIndexDescriptor? expected)
     {
-        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        if (!CanSelect || filter is not { } selectedFilter || _volume is not { } volume || _mount is not { } mount) return;
         var cts = Begin();
         try
         {
             ResetResults();
             _status.Text = L("Проверка сохранённого снимка и поиск…", "Validating and searching saved snapshot…");
-            var result = await _search(volume, mount, query, offset, PageSize, cts.Token);
+            var result = await _search(volume, mount, query, selectedFilter, offset, PageSize, cts.Token);
             if (!CanPublish(cts)) return;
             _status.Text = StatusText(result.Status);
             if (result.Snapshot is not { } snapshot || result.Offset != offset) return;
@@ -286,12 +325,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
             }
             _descriptor = snapshot;
             _lastQuery = query;
+            _lastSearchFilter = selectedFilter;
             _offset = offset;
             _total = result.TotalMatches;
             _status.Text += " · " + Describe(snapshot);
             long start = result.Matches.Count == 0 ? 0 : (long)offset + 1;
             long end = result.Matches.Count == 0 ? 0 : (long)offset + result.Matches.Count;
-            _range.Text = L($"Совпадения {start:N0}–{end:N0} из {_total:N0}", $"Matches {start:N0}–{end:N0} of {_total:N0}");
+            _range.Text = SearchFilterLabel(selectedFilter) + " · " + L($"Совпадения {start:N0}–{end:N0} из {_total:N0}", $"Matches {start:N0}–{end:N0} of {_total:N0}") + L(" · логические размеры", " · logical sizes");
             foreach (var item in result.Matches) AddIndexRow(item, snapshot);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
@@ -303,7 +343,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         ? ReadSameSizeAsync(offset, length, snapshot)
         : _browseMode
             ? BrowseAsync(offset, _folder, _descriptor)
-            : SearchAsync(offset, _lastQuery, _descriptor);
+            : SearchAsync(offset, _lastQuery, _lastSearchFilter, _descriptor);
 
     private async Task ShowSizeCandidatesAsync()
     {

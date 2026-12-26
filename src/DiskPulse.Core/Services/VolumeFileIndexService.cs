@@ -20,6 +20,13 @@ public sealed record VolumeFileIndexLimits(
 
 public enum VolumeFileIndexPreset { Standard = 0, Extended = 1 }
 
+/// <summary>Фильтр наблюдаемых записей снимка, размеры всегда логические.</summary>
+public enum VolumeFileIndexSearchFilter
+{
+    Any = 0, Files = 1, Folders = 2,
+    FilesAtLeast100MiB = 3, FilesAtLeast1GiB = 4, FilesAtLeast10GiB = 5
+}
+
 public enum VolumeFileIndexStatus
 {
     SavedComplete, SavedPartial, AvailableComplete, AvailablePartial, Empty, IdentityUnavailable,
@@ -125,18 +132,51 @@ public sealed partial class VolumeFileIndexService
         string query,
         int maxResults,
         long offset,
+        CancellationToken cancellationToken = default) =>
+        SearchFilteredPageAsync(selectedVolume, selectedMountPath, readFreshInventory, query,
+            VolumeFileIndexSearchFilter.Any, maxResults, offset, cancellationToken);
+
+    /// <summary>Поиск по тексту и типу/минимальной логической длине записи в том же проверенном снимке.
+    /// Выборка не меняет порядок обхода, не открывает реальные пути.</summary>
+    public Task<VolumeFileIndexSearchResult> SearchFilteredPageAsync(
+        VolumeInventoryEntry selectedVolume,
+        string selectedMountPath,
+        Func<CancellationToken, VolumeInventorySnapshot> readFreshInventory,
+        string query,
+        VolumeFileIndexSearchFilter filter,
+        int maxResults,
+        long offset,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(selectedVolume);
         ArgumentNullException.ThrowIfNull(readFreshInventory);
-        ArgumentNullException.ThrowIfNull(query);
-        if (query.Length > 256 || query.Any(char.IsControl) || maxResults is < 1 or > MaxSearchResults || offset is < 0 or > HardMaxRecords)
-            throw new ArgumentOutOfRangeException(nameof(query), "The query or result limit is too large or invalid.");
+        ValidateSearch(query, filter, maxResults, offset);
         string normalizedQuery = query.Replace('\\', '/');
         return Task.Run(() => QueryCore(selectedVolume, selectedMountPath, readFreshInventory,
-            (path, _, _) => path.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase),
+            (path, kind, logicalBytes) => MatchesSearchFilter(filter, kind, logicalBytes) &&
+                path.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase),
             maxResults, offset, cancellationToken));
     }
+
+    private static void ValidateSearch(string query, VolumeFileIndexSearchFilter filter, int maxResults, long offset)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (!Enum.IsDefined(filter)) throw new ArgumentOutOfRangeException(nameof(filter));
+        if (query.Length > 256 || query.Any(char.IsControl) || maxResults is < 1 or > MaxSearchResults || offset is < 0 or > HardMaxRecords)
+            throw new ArgumentOutOfRangeException(nameof(query), "The query or result limit is too large or invalid.");
+    }
+
+    private static bool MatchesSearchFilter(VolumeFileIndexSearchFilter filter, VolumeTraversalEntryKind kind,
+        long? logicalBytes) => filter switch
+    {
+        VolumeFileIndexSearchFilter.Any => true,
+        VolumeFileIndexSearchFilter.Files => kind == VolumeTraversalEntryKind.File,
+        VolumeFileIndexSearchFilter.Folders => kind == VolumeTraversalEntryKind.Directory,
+        VolumeFileIndexSearchFilter.FilesAtLeast100MiB => kind == VolumeTraversalEntryKind.File && logicalBytes.HasValue && logicalBytes.Value >= 100L * 1024 * 1024,
+        VolumeFileIndexSearchFilter.FilesAtLeast1GiB => kind == VolumeTraversalEntryKind.File && logicalBytes.HasValue && logicalBytes.Value >= 1024L * 1024 * 1024,
+        VolumeFileIndexSearchFilter.FilesAtLeast10GiB => kind == VolumeTraversalEntryKind.File && logicalBytes.HasValue && logicalBytes.Value >= 10L * 1024 * 1024 * 1024,
+        _ => false
+    };
 
     private async Task<VolumeFileIndexWriteResult> SaveCoreAsync(
         VolumeInventoryEntry selectedVolume, string mountPath,

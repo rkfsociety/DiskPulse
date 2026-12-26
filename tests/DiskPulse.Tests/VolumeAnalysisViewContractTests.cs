@@ -137,6 +137,13 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not { } limits", panel);
         Assert.Contains("_save(volume, mount, limits, cts.Token)", panel);
         Assert.Contains("_find.Click += (_, _) => _ = SearchAsync(0", panel);
+        Assert.Contains("_searchFilter.SelectedIndex = 0", panel);
+        Assert.Contains("_searchFilter.IsEnabled = CanSelect", panel);
+        Assert.Contains("CurrentSearchFilter == _lastSearchFilter", panel);
+        Assert.Contains("CurrentSearchFilter != _lastSearchFilter", panel);
+        Assert.Contains("SearchAsync(offset, _lastQuery, _lastSearchFilter, _descriptor)", panel);
+        Assert.Contains("_search(volume, mount, query, selectedFilter, offset, PageSize, cts.Token)", panel);
+        Assert.Contains("SearchVolumeFilteredAsync(volume, mount, query, filter", source);
         Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
         Assert.Contains("if (!yes || !CanPublish(cts)) return;", panel);
         Assert.Contains("L(\"Отмена\", \"Cancel\"), true, cts.Token", panel);

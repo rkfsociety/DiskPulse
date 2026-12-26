@@ -88,6 +88,18 @@ public sealed partial class VolumeFileIndexService
             (root, inventory) => SearchPageAsync(selectedVolume, root, inventory, query,
                 maxResults, offset, cancellationToken), cancellationToken);
 
+    /// <summary>Проверенный поиск с фильтром наблюдаемых записей; без обхода файловой системы.</summary>
+    public Task<VolumeFileIndexSearchResult> SearchVolumeFilteredAsync(VolumeInventoryEntry selectedVolume,
+        string selectedDriveRoot, string query, VolumeFileIndexSearchFilter filter, int maxResults = 100,
+        long offset = 0, CancellationToken cancellationToken = default)
+    {
+        ValidateSearch(query, filter, maxResults, offset);
+        return RunVolumeQueryAsync<VolumeFileIndexSearchResult>(selectedVolume, selectedDriveRoot,
+            status => new(status, null, [], 0),
+            (root, inventory) => SearchFilteredPageAsync(selectedVolume, root, inventory, query,
+                filter, maxResults, offset, cancellationToken), cancellationToken);
+    }
+
     // All user-facing snapshot queries share the same local-only admission,
     // missing-directory handling and real fresh inventory resolver.
     private Task<TResult> RunVolumeQueryAsync<TResult>(VolumeInventoryEntry selectedVolume,
