@@ -20,10 +20,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly IPulseDialogService _dialogs;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
+    private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
+    private readonly Button _browseRoot = new(), _up = new();
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
-    private readonly TextBlock _status = Note(""), _range = Note("");
+    private readonly TextBlock _status = Note(""), _range = Note(""), _folderText = Note("");
+    private readonly StackPanel _folderNavigation = new() { Spacing = 3, IsVisible = false };
     private readonly StackPanel _rows = new() { Spacing = 5 };
     private readonly ScrollViewer _scroll;
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
@@ -32,6 +35,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private string? _mount;
     private VolumeFileIndexDescriptor? _descriptor;
     private string _lastQuery = "";
+    private string _folder = "";
+    private bool _browseMode;
     private int _offset;
     private long _total;
     private bool _canOperate, _attached, _disposed;
@@ -45,21 +50,25 @@ internal sealed class VolumeFileIndexPanel : UserControl
     public VolumeFileIndexPanel(IPulseDialogService dialogs,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
+        Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
         Func<CancellationToken, Task<string>> clear)
     {
         _dialogs = dialogs;
         _save = save;
         _search = search;
+        _browse = browse;
         _clear = clear;
         _build.Content = L("Создать / обновить снимок", "Create / refresh snapshot");
         _find.Content = L("Найти в снимке", "Search snapshot");
+        _browseRoot.Content = L("Папки снимка", "Browse snapshot");
+        _up.Content = L("↑ Уровень выше", "↑ Parent folder");
         _clearIndex.Content = L("Удалить сохранённый снимок", "Clear saved snapshot");
         _cancel.Content = L("Отменить", "Cancel");
         _previous.Content = L("Назад", "Previous");
         _next.Content = L("Далее", "Next");
         _query.Watermark = L("Имя файла или часть пути", "File name or part of path");
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -68,7 +77,12 @@ internal sealed class VolumeFileIndexPanel : UserControl
         foreach (var button in new[] { _build, _clearIndex, _cancel }) actions.Children.Add(button);
         var queryBar = new StackPanel { Spacing = 5 };
         queryBar.Children.Add(_query);
-        queryBar.Children.Add(_find);
+        var queryActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        queryActions.Children.Add(_find);
+        queryActions.Children.Add(_browseRoot);
+        queryBar.Children.Add(queryActions);
+        _folderNavigation.Children.Add(_folderText);
+        _folderNavigation.Children.Add(_up);
         var pages = new WrapPanel { Orientation = Orientation.Horizontal };
         pages.Children.Add(_previous);
         pages.Children.Add(_next);
@@ -80,6 +94,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         content.Children.Add(_progress);
         content.Children.Add(_status);
         content.Children.Add(queryBar);
+        content.Children.Add(_folderNavigation);
         content.Children.Add(_range);
         content.Children.Add(pages);
         _scroll = new ScrollViewer
@@ -100,8 +115,10 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _build.Click += (_, _) => _ = CreateSnapshotAsync();
         _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
         _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
-        _previous.Click += (_, _) => _ = SearchAsync(Math.Max(0, _offset - PageSize), _lastQuery, _descriptor);
-        _next.Click += (_, _) => _ = SearchAsync(_offset + PageSize, _lastQuery, _descriptor);
+        _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
+        _up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor);
+        _previous.Click += (_, _) => _ = MovePageAsync(Math.Max(0, _offset - PageSize));
+        _next.Click += (_, _) => _ = MovePageAsync(_offset + PageSize);
         _cancel.Click += (_, _) => { _active?.Cancel(); UpdateControls(); };
         _query.TextChanged += (_, _) => UpdateControls();
         _query.KeyDown += (_, e) =>
@@ -148,11 +165,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
     {
         _build.IsEnabled = CanSelect;
         _find.IsEnabled = CanSelect;
+        _browseRoot.IsEnabled = CanSelect;
+        _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
         _query.IsEnabled = CanSelect;
         _clearIndex.IsEnabled = Ready;
         _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
         _progress.IsVisible = IsBusy && _attached && !_disposed;
-        bool sameQuery = _descriptor is not null && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal);
+        bool sameQuery = _descriptor is not null && (_browseMode || string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal));
         _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
         _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
     }
@@ -185,6 +204,10 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private void ResetResults()
     {
         _descriptor = null;
+        _browseMode = false;
+        _folder = "";
+        _folderNavigation.IsVisible = false;
+        _folderText.Text = "";
         _offset = 0;
         _total = 0;
         _rows.Children.Clear();
@@ -240,19 +263,92 @@ internal sealed class VolumeFileIndexPanel : UserControl
             long start = result.Matches.Count == 0 ? 0 : (long)offset + 1;
             long end = result.Matches.Count == 0 ? 0 : (long)offset + result.Matches.Count;
             _range.Text = L($"Совпадения {start:N0}–{end:N0} из {_total:N0}", $"Matches {start:N0}–{end:N0} of {_total:N0}");
-            foreach (var item in result.Matches)
-            {
-                var row = new StackPanel { Spacing = 2 };
-                row.Children.Add(new TextBlock { Text = item.RelativePath, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.SemiBold });
-                row.Children.Add(Note(item.Kind == VolumeTraversalEntryKind.Directory ? L("Папка · размер не суммируется", "Folder · size not aggregated") :
-                    item.LogicalBytes is long bytes ? $"{bytes:N0} {L("Б логически", "logical B")}" : L("Размер неизвестен", "Size unknown")));
-                _rows.Children.Add(new Border { Child = row, Padding = new Thickness(6), CornerRadius = new CornerRadius(5),
-                    Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)) });
-            }
+            foreach (var item in result.Matches) AddIndexRow(item, snapshot);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
         finally { End(cts); }
+    }
+
+    private Task MovePageAsync(int offset) => _browseMode
+        ? BrowseAsync(offset, _folder, _descriptor)
+        : SearchAsync(offset, _lastQuery, _descriptor);
+
+    // Канонический путь снимка использует "/". Не преобразуем его в путь ОС
+    // и никогда не открываем такой файл или папку на реальном накопителе.
+    internal static string ParentFolder(string canonicalFolder)
+    {
+        int slash = canonicalFolder.LastIndexOf('/');
+        return slash < 0 ? "" : canonicalFolder[..slash];
+    }
+
+    private async Task BrowseAsync(int offset, string folder, VolumeFileIndexDescriptor? expected)
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и папки…", "Validating snapshot and folder…");
+            var result = await _browse(volume, mount, folder, offset, PageSize, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Status is not (VolumeFileIndexStatus.AvailableComplete or VolumeFileIndexStatus.AvailablePartial) ||
+                result.Snapshot is not { } snapshot || result.Offset != offset || result.CanonicalFolderPath is not { } actualFolder)
+            {
+                if (result.Snapshot is { } known)
+                    _status.Text += " · " + Describe(known) + (known.Complete ? "" : L(" · неполный снимок", " · partial snapshot"));
+                return;
+            }
+            if (expected is not null && expected != snapshot)
+            {
+                _status.Text = L("Снимок изменился. Откройте папки снимка заново.", "The snapshot changed. Open the snapshot browser again.");
+                return;
+            }
+            _descriptor = snapshot;
+            _browseMode = true;
+            _folder = actualFolder;
+            _offset = offset;
+            _total = result.TotalMatches;
+            _folderNavigation.IsVisible = true;
+            _folderText.Text = L("Снимок / ", "Snapshot / ") + (_folder.Length == 0 ? L("корень", "root") : _folder);
+            _status.Text += " · " + Describe(snapshot);
+            long start = result.Entries.Count == 0 ? 0 : (long)offset + 1;
+            long end = result.Entries.Count == 0 ? 0 : (long)offset + result.Entries.Count;
+            string bytes = result.DirectObservedLogicalBytes is long logical ? $"{logical:N0} {L("Б", "B")}" : "—";
+            string fileCount = result.DirectObservedFiles?.ToString("N0") ?? "—";
+            string folderCount = result.DirectObservedDirectories?.ToString("N0") ?? "—";
+            _range.Text = L($"Записи {start:N0}–{end:N0} из {_total:N0} · файлы: {fileCount}, папки: {folderCount} · непосредственно наблюдаемые файлы: {bytes} (не размер поддерева)",
+                $"Entries {start:N0}–{end:N0} of {_total:N0} · files: {fileCount}, folders: {folderCount} · directly observed files: {bytes} (not subtree size)");
+            foreach (var item in result.Entries) AddIndexRow(item, snapshot);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private void AddIndexRow(VolumeFileIndexEntry item, VolumeFileIndexDescriptor snapshot)
+    {
+        var row = new StackPanel { Spacing = 2 };
+        string label = _browseMode ? item.RelativePath[(item.RelativePath.LastIndexOf('/') + 1)..] : item.RelativePath;
+        row.Children.Add(new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.SemiBold });
+        if (item.Kind == VolumeTraversalEntryKind.Directory)
+        {
+            row.Children.Add(Note(L("Папка в снимке · открыть список", "Folder in snapshot · browse")));
+            var open = new Button
+            {
+                Content = row, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(6)
+            };
+            open.Classes.Add("secondary-btn");
+            open.IsEnabled = true;
+            open.Click += (_, _) => _ = BrowseAsync(0, item.RelativePath, snapshot);
+            _rows.Children.Add(open);
+            return;
+        }
+        row.Children.Add(Note(item.LogicalBytes is long bytes ? $"{bytes:N0} {L("Б логически", "logical B")}" : L("Размер неизвестен", "Size unknown")));
+        _rows.Children.Add(new Border { Child = row, Padding = new Thickness(6), CornerRadius = new CornerRadius(5),
+            Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)) });
     }
 
     private async Task ClearSnapshotAsync()
@@ -299,6 +395,9 @@ internal sealed class VolumeFileIndexPanel : UserControl
         VolumeFileIndexStatus.Cancelled => L("Операция отменена.", "Operation cancelled."),
         VolumeFileIndexStatus.Busy => L("Индекс или анализ выполняется в другом экземпляре.", "Index or analysis is busy in another instance."),
         VolumeFileIndexStatus.RecoveryRequired => L("Найден незавершённый или неизвестный файл снимка. Очистка удаляет только распознанные файлы индекса.", "An unfinished or unknown snapshot file exists. Clearing only removes recognized index files."),
+        VolumeFileIndexStatus.FolderNotObserved => L("Эта папка не наблюдалась в сохранённом снимке.", "This folder was not observed in the saved snapshot."),
+        VolumeFileIndexStatus.FolderAmbiguous => L("Неоднозначное соответствие папки в снимке.", "Folder match in snapshot is ambiguous."),
+        VolumeFileIndexStatus.InvalidFolderPath => L("Некорректный путь папки в снимке.", "Invalid snapshot folder path."),
         VolumeFileIndexStatus.Corrupt => L("Снимок повреждён. Данные не показаны.", "Snapshot is corrupt. No data displayed."),
         _ => L("Сведения недоступны. Сохранённые данные не считаются актуальными.", "Data unavailable. Saved data is not assumed current.")
     };

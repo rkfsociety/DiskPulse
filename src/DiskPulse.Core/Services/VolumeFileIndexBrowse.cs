@@ -1,0 +1,159 @@
+namespace Cleaner;
+
+/// <summary>A bounded page of directly observed child records in one saved folder.</summary>
+public sealed record VolumeFileIndexBrowseResult(
+    VolumeFileIndexStatus Status, VolumeFileIndexDescriptor? Snapshot, string? CanonicalFolderPath,
+    IReadOnlyList<VolumeFileIndexEntry> Entries, long TotalMatches, long Offset,
+    long? DirectObservedFiles, long? DirectObservedDirectories, long? DirectObservedLogicalBytes)
+{
+    public bool MoreMatches => TotalMatches > Offset + Entries.Count;
+    public static VolumeFileIndexBrowseResult Unavailable(VolumeFileIndexStatus status) =>
+        new(status, null, null, [], 0, 0, null, null, null);
+}
+
+public sealed partial class VolumeFileIndexService
+{
+    /// <summary>
+    /// Browse the saved root ("") or an exactly identified canonical relative directory.
+    /// No path is resolved against the live filesystem; children alone do not prove that the
+    /// requested directory was observed. The complete bounded snapshot is integrity-checked.
+    /// </summary>
+    public Task<VolumeFileIndexBrowseResult> BrowsePageAsync(
+        VolumeInventoryEntry selectedVolume,
+        string selectedMountPath,
+        Func<CancellationToken, VolumeInventorySnapshot> readFreshInventory,
+        string relativeFolder,
+        int maxResults = 100,
+        long offset = 0,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(selectedVolume);
+        ArgumentNullException.ThrowIfNull(readFreshInventory);
+        ValidateBrowsePage(maxResults, offset);
+        if (!IsCanonicalBrowseFolder(relativeFolder))
+            return Task.FromResult(NoBrowseResult(VolumeFileIndexStatus.InvalidFolderPath, offset));
+        return Task.Run(() =>
+        {
+            var folder = new FolderQuery(relativeFolder);
+            var result = QueryCore(selectedVolume, selectedMountPath, readFreshInventory, folder.Match,
+                maxResults, offset, cancellationToken);
+            // Do not leak even the accumulated counters if validation or re-identification failed.
+            if (result.Status is not (VolumeFileIndexStatus.AvailableComplete or VolumeFileIndexStatus.AvailablePartial))
+                return NoBrowseResult(result.Status, offset);
+            if (folder.Ambiguous)
+                return NoBrowseResult(VolumeFileIndexStatus.FolderAmbiguous, offset, result.Snapshot);
+            if (folder.CanonicalPath == null)
+                return NoBrowseResult(VolumeFileIndexStatus.FolderNotObserved, offset, result.Snapshot);
+            return new VolumeFileIndexBrowseResult(result.Status, result.Snapshot, folder.CanonicalPath,
+                result.Matches, result.TotalMatches, offset, folder.Files, folder.Directories,
+                folder.Overflow ? null : folder.LogicalBytes);
+        });
+    }
+
+    /// <summary>Production Windows entry point; uses the same local-only snapshot admission as search.</summary>
+    public Task<VolumeFileIndexBrowseResult> BrowseVolumeAsync(
+        VolumeInventoryEntry selectedVolume,
+        string selectedDriveRoot,
+        string relativeFolder,
+        int maxResults = 100,
+        long offset = 0,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBrowsePage(maxResults, offset);
+        if (!IsCanonicalBrowseFolder(relativeFolder))
+            return Task.FromResult(NoBrowseResult(VolumeFileIndexStatus.InvalidFolderPath, offset));
+        return RunVolumeQueryAsync<VolumeFileIndexBrowseResult>(selectedVolume, selectedDriveRoot,
+            status => NoBrowseResult(status, offset),
+            (root, inventory) => BrowsePageAsync(selectedVolume, root, inventory, relativeFolder,
+                maxResults, offset, cancellationToken), cancellationToken);
+    }
+
+    private static void ValidateBrowsePage(int maxResults, long offset)
+    {
+        if (maxResults is < 1 or > MaxSearchResults)
+            throw new ArgumentOutOfRangeException(nameof(maxResults));
+        if (offset is < 0 or > HardMaxRecords)
+            throw new ArgumentOutOfRangeException(nameof(offset));
+    }
+
+    private static bool IsCanonicalBrowseFolder(string? path) =>
+        path == "" || (TryNormalizeRelativePath(path, out var normalized) &&
+            string.Equals(path, normalized, StringComparison.Ordinal));
+
+    private static VolumeFileIndexBrowseResult NoBrowseResult(VolumeFileIndexStatus status, long offset,
+        VolumeFileIndexDescriptor? snapshot = null) =>
+        new(status, snapshot, null, [], 0, offset, null, null, null);
+
+    // Per-query bounded metadata only; the validated reader keeps at most one page of paths.
+    // The selected directory record might appear later than its children in a malformed or
+    // externally generated snapshot; no results escape until the entire stream is checked.
+    private sealed class FolderQuery
+    {
+        private readonly string _requested;
+        private bool _caseCollision, _exactFile;
+        private string? _directParentSpelling;
+        public string? CanonicalPath { get; private set; }
+        public bool Ambiguous => _caseCollision || (CanonicalPath != null && _exactFile);
+        public long Files { get; private set; }
+        public long Directories { get; private set; }
+        public long LogicalBytes { get; private set; }
+        public bool Overflow { get; private set; }
+
+        public FolderQuery(string requested)
+        {
+            _requested = requested;
+            // Traversal counts the selected root, without a corresponding emitted index entry.
+            if (requested.Length == 0) CanonicalPath = "";
+        }
+
+        public bool Match(string path, VolumeTraversalEntryKind kind, long? logicalBytes)
+        {
+            if (_requested.Length > 0 && path.Equals(_requested, StringComparison.OrdinalIgnoreCase))
+            {
+                if (kind == VolumeTraversalEntryKind.Directory)
+                {
+                    if (CanonicalPath != null && !CanonicalPath.Equals(path, StringComparison.Ordinal))
+                        _caseCollision = true;
+                    CanonicalPath ??= path;
+                    if (_directParentSpelling != null && !_directParentSpelling.Equals(path, StringComparison.Ordinal))
+                        _caseCollision = true;
+                }
+                else
+                {
+                    // Same case-insensitive name observed as both directory and file is not
+                    // a verified navigable directory. File-only names are never directories.
+                    _exactFile = true;
+                }
+                return false;
+            }
+
+            int slash = path.LastIndexOf('/');
+            bool direct = slash < 0 ? _requested.Length == 0 :
+                path.AsSpan(0, slash).Equals(_requested.AsSpan(), StringComparison.OrdinalIgnoreCase);
+            if (!direct) return false;
+            if (slash >= 0)
+            {
+                // A normal traversal uses the same canonical spelling for a parent and
+                // its children. Mixed spellings could be case-sensitive siblings or a
+                // concurrent rename. Do not combine those observations.
+                string parent = path[..slash];
+                if ((_directParentSpelling != null && !_directParentSpelling.Equals(parent, StringComparison.Ordinal)) ||
+                    (CanonicalPath != null && !CanonicalPath.Equals(parent, StringComparison.Ordinal)))
+                    _caseCollision = true;
+                _directParentSpelling ??= parent;
+            }
+
+            if (kind == VolumeTraversalEntryKind.Directory)
+                Directories++;
+            else
+            {
+                Files++;
+                if (logicalBytes is not long length || length < 0 || length > long.MaxValue - LogicalBytes)
+                    Overflow = true;
+                else if (!Overflow)
+                    LogicalBytes += length;
+            }
+            return true;
+        }
+    }
+}

@@ -12,7 +12,8 @@ public enum VolumeFileIndexStatus
 {
     SavedComplete, SavedPartial, AvailableComplete, AvailablePartial, Empty, IdentityUnavailable,
     VolumeMismatch, LimitReached, Cancelled, Busy, RecoveryRequired, Corrupt, Unavailable,
-    ConsentRequired, UnsupportedPlatform, Cleared, ClearPartial
+    ConsentRequired, UnsupportedPlatform, Cleared, ClearPartial,
+    InvalidFolderPath, FolderNotObserved, FolderAmbiguous
 }
 
 /// <summary>Only a relative path, entry kind and per-name logical length. No content/physical identity.</summary>
@@ -117,7 +118,9 @@ public sealed partial class VolumeFileIndexService
         ArgumentNullException.ThrowIfNull(query);
         if (query.Length > 256 || query.Any(char.IsControl) || maxResults is < 1 or > MaxSearchResults || offset is < 0 or > HardMaxRecords)
             throw new ArgumentOutOfRangeException(nameof(query), "The query or result limit is too large or invalid.");
-        return Task.Run(() => SearchCore(selectedVolume, selectedMountPath, readFreshInventory, query,
+        string normalizedQuery = query.Replace('\\', '/');
+        return Task.Run(() => QueryCore(selectedVolume, selectedMountPath, readFreshInventory,
+            (path, _, _) => path.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase),
             maxResults, offset, cancellationToken));
     }
 
@@ -196,8 +199,10 @@ public sealed partial class VolumeFileIndexService
         }
     }
 
-    private VolumeFileIndexSearchResult SearchCore(VolumeInventoryEntry selectedVolume, string mountPath,
-        Func<CancellationToken, VolumeInventorySnapshot> inventory, string query, int maxResults, long offset, CancellationToken token)
+    private VolumeFileIndexSearchResult QueryCore(VolumeInventoryEntry selectedVolume, string mountPath,
+        Func<CancellationToken, VolumeInventorySnapshot> inventory,
+        Func<string, VolumeTraversalEntryKind, long?, bool> match,
+        int maxResults, long offset, CancellationToken token)
     {
         FileStream? lease = null;
         static VolumeFileIndexSearchResult NoResult(VolumeFileIndexStatus status) => new(status, null, [], 0);
@@ -219,7 +224,7 @@ public sealed partial class VolumeFileIndexService
             VolumeFileIndexSearchResult result;
             using (var stream = new FileStream(PrimaryPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                result = ReadSnapshot(stream, key, query.Replace('\\', '/'), maxResults, offset, token);
+                result = ReadSnapshot(stream, key, match, maxResults, offset, token);
             }
 
             // Do not hand over results from a stale or substituted volume.
@@ -313,7 +318,8 @@ public sealed partial class VolumeFileIndexService
     }
 
     private static VolumeFileIndexSearchResult ReadSnapshot(FileStream stream, string expectedKey,
-        string query, int maxResults, long offset, CancellationToken token)
+        Func<string, VolumeTraversalEntryKind, long?, bool> match,
+        int maxResults, long offset, CancellationToken token)
     {
         long initialLength = stream.Length;
         if (initialLength < Magic.Length + 32 + LegacyFooterBytes || initialLength > HardMaxBytes)
@@ -351,11 +357,12 @@ public sealed partial class VolumeFileIndexService
             string path = StrictUtf8.GetString(bytes);
             if (!TryNormalizeRelativePath(path, out var normalized) || normalized != path)
                 throw new InvalidDataException("Non-canonical relative index path.");
-            if (!path.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
+            var kind = marker == FileMarker ? VolumeTraversalEntryKind.File : VolumeTraversalEntryKind.Directory;
+            long? logicalBytes = marker == FileMarker ? logical : null;
+            if (!match(path, kind, logicalBytes)) continue;
             totalMatches++;
             if (totalMatches > offset && matches.Count < maxResults)
-                matches.Add(new(path, marker == FileMarker ? VolumeTraversalEntryKind.File : VolumeTraversalEntryKind.Directory,
-                    marker == FileMarker ? logical : null));
+                matches.Add(new(path, kind, logicalBytes));
         }
         long storedCount = ReadInt64(stream, hash);
         var reason = (VolumeTraversalEndReason)ReadMarker(stream, hash);

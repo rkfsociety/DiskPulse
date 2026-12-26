@@ -119,6 +119,15 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("L(\"Отмена\", \"Cancel\"), true, cts.Token", panel);
         Assert.Contains("expected != snapshot", panel);
         Assert.Contains("result.Offset != offset", panel);
+        Assert.Contains("_browseRoot.Click += (_, _) => _ = BrowseAsync(0, \"\"", panel);
+        Assert.Contains("_up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor)", panel);
+        Assert.Contains("open.Click += (_, _) => _ = BrowseAsync(0, item.RelativePath, snapshot)", panel);
+        Assert.Contains("result.CanonicalFolderPath", panel);
+        Assert.Contains("result.DirectObservedLogicalBytes", panel);
+        Assert.Contains("not subtree size", panel);
+        Assert.Contains("BrowseVolumeAsync(volume, mount, folder", source);
+        Assert.DoesNotContain("Path.GetFullPath", panel);
+        Assert.DoesNotContain("File.Open", panel);
         Assert.Contains("DetachedFromVisualTree", panel);
         Assert.DoesNotContain("Process.Start(", panel);
         Assert.DoesNotContain("File.Delete(", panel);

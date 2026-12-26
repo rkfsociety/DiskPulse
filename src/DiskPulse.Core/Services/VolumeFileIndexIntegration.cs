@@ -82,39 +82,47 @@ public sealed partial class VolumeFileIndexService
     /// <summary>Search only a previously verified snapshot. This does not start a traversal.</summary>
     public Task<VolumeFileIndexSearchResult> SearchVolumeAsync(VolumeInventoryEntry selectedVolume,
         string selectedDriveRoot, string query, int maxResults = 100, long offset = 0,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RunVolumeQueryAsync<VolumeFileIndexSearchResult>(selectedVolume, selectedDriveRoot,
+            status => new(status, null, [], 0),
+            (root, inventory) => SearchPageAsync(selectedVolume, root, inventory, query,
+                maxResults, offset, cancellationToken), cancellationToken);
+
+    // All user-facing snapshot queries share the same local-only admission,
+    // missing-directory handling and real fresh inventory resolver.
+    private Task<TResult> RunVolumeQueryAsync<TResult>(VolumeInventoryEntry selectedVolume,
+        string selectedDriveRoot,
+        Func<VolumeFileIndexStatus, TResult> noResult,
+        Func<string, Func<CancellationToken, VolumeInventorySnapshot>, Task<TResult>> read,
+        CancellationToken cancellationToken)
     {
         if (!OperatingSystem.IsWindows())
-            return Task.FromResult(new VolumeFileIndexSearchResult(
-                VolumeFileIndexStatus.UnsupportedPlatform, null, [], 0));
+            return Task.FromResult(noResult(VolumeFileIndexStatus.UnsupportedPlatform));
         ArgumentNullException.ThrowIfNull(selectedVolume);
         if (!TryNormalizeExactDriveRoot(selectedDriveRoot, out var root))
-            return Task.FromResult(new VolumeFileIndexSearchResult(
-                VolumeFileIndexStatus.IdentityUnavailable, null, [], 0));
+            return Task.FromResult(noResult(VolumeFileIndexStatus.IdentityUnavailable));
         if (!IsDedicatedDirectory())
-            return Task.FromResult(new VolumeFileIndexSearchResult(
-                VolumeFileIndexStatus.Unavailable, null, [], 0));
+            return Task.FromResult(noResult(VolumeFileIndexStatus.Unavailable));
         return Task.Run(async () =>
         {
             if (cancellationToken.IsCancellationRequested)
-                return new VolumeFileIndexSearchResult(VolumeFileIndexStatus.Cancelled, null, [], 0);
+                return noResult(VolumeFileIndexStatus.Cancelled);
             try
             {
                 var attributes = File.GetAttributes(_directory);
                 if ((attributes & FileAttributes.Directory) == 0 || (attributes & UnsafeAttributes) != 0)
-                    return new VolumeFileIndexSearchResult(VolumeFileIndexStatus.Unavailable, null, [], 0);
+                    return noResult(VolumeFileIndexStatus.Unavailable);
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
-                return new VolumeFileIndexSearchResult(VolumeFileIndexStatus.Empty, null, [], 0);
+                return noResult(VolumeFileIndexStatus.Empty);
             }
             catch (Exception ex) when (IsStorageFailure(ex))
             {
-                return new VolumeFileIndexSearchResult(VolumeFileIndexStatus.Unavailable, null, [], 0);
+                return noResult(VolumeFileIndexStatus.Unavailable);
             }
             var inventory = new VolumeInventoryService();
-            return await SearchPageAsync(selectedVolume, root, inventory.Read, query, maxResults, offset,
-                cancellationToken).ConfigureAwait(false);
+            return await read(root, inventory.Read).ConfigureAwait(false);
         });
     }
 
