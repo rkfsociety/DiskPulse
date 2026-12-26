@@ -225,4 +225,7 @@
         <Setter Property="Padding" Value="10,8" />
         <Setter Property="FontSize" Value="13" />
     </Style>
+    <Style Selector="Border.card.inventory-selected">
+        <Setter Property="BorderBrush" Value="{StaticResource Purple}" />
+    </Style>
 </Styles>

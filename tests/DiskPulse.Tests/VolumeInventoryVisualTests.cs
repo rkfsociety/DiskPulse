@@ -24,6 +24,20 @@ public sealed class VolumeInventoryVisualTests
         Assert.True(width * (columns + 1) > available);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(340, false)]
+    [InlineData(1059, false)]
+    [InlineData(1060, true)]
+    [InlineData(1440, true)]
+    [InlineData(2048, true)]
+    public void InspectorIsBesideCardsOnlyWhenTwoCardColumnsStillFit(double width, bool side)
+    {
+        Assert.Equal(side, VolumeInventoryView.UseSideInspector(width));
+        if (side)
+            Assert.True(VolumeInventoryView.GetCardWidth(width - 368 - 12) * 2 <= width - 368 - 12);
+    }
+
     [Fact]
     public void UninitializedViewportDoesNotSetAnInvalidWidth()
     {

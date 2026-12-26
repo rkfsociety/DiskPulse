@@ -22,6 +22,18 @@ public sealed class VolumeInventoryView : UserControl
         Orientation = Orientation.Horizontal,
         HorizontalAlignment = HorizontalAlignment.Stretch
     };
+    private readonly Grid _inventoryLayout = new()
+    {
+        RowSpacing = 12, ColumnDefinitions = new ColumnDefinitions("*"),
+        RowDefinitions = new RowDefinitions("Auto,Auto")
+    };
+    private bool _sideInspector;
+    private readonly Border _inspector = new()
+    {
+        IsVisible = false, VerticalAlignment = VerticalAlignment.Top,
+        Classes = { "card" }, Padding = new Thickness(16)
+    };
+    private Border? _selectedCard;
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private CancellationTokenSource? _activeRead;
@@ -73,10 +85,15 @@ public sealed class VolumeInventoryView : UserControl
         content.Children.Add(header);
         content.Children.Add(statusPanel);
         content.Children.Add(info);
-        content.Children.Add(_rows);
-        content.SizeChanged += (_, e) =>
+        _rows.VerticalAlignment = VerticalAlignment.Top;
+        _inventoryLayout.Children.Add(_rows);
+        Grid.SetRow(_inspector, 1);
+        _inventoryLayout.Children.Add(_inspector);
+        content.Children.Add(_inventoryLayout);
+        _inventoryLayout.SizeChanged += (_, e) => UpdateInventoryLayout(e.NewSize.Width);
+        _rows.SizeChanged += (_, e) =>
         {
-            // Реальный viewport модуля, а не размер экрана или одна фиксированная ширина.
+            // Реальная ширина сетки после выделения места панели подробностей.
             var cardWidth = GetCardWidth(e.NewSize.Width);
             if (cardWidth > 0 && (double.IsNaN(_rows.ItemWidth) || Math.Abs(_rows.ItemWidth - cardWidth) >= 1))
                 _rows.ItemWidth = cardWidth;
@@ -111,6 +128,7 @@ public sealed class VolumeInventoryView : UserControl
         _activeRead = cts;
         _refresh.IsEnabled = false;
         _status.Text = L("Получение сведений о томах…", "Reading volume metadata…");
+        CloseInspector();
         _rows.Children.Clear();
         try
         {
@@ -268,6 +286,82 @@ public sealed class VolumeInventoryView : UserControl
                 $"Available to user: {Capacity(volume.AvailableBytes)}"), "inventory-secondary"));
         row.Children.Add(capacity);
 
+        var open = new Button
+        {
+            Content = L("Подробнее", "Details"), HorizontalAlignment = HorizontalAlignment.Left
+        };
+        open.Classes.Add("secondary-btn");
+        AutomationProperties.SetName(open, L($"Подробнее · {label} · {roots}", $"Details · {label} · {roots}"));
+        row.Children.Add(open);
+        var card = new Border
+        {
+            Child = row, Padding = new Thickness(16), Margin = new Thickness(0, 0, 12, 12),
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        card.Classes.Add("card");
+        open.Click += (_, _) => SelectVolume(card, volume, history, trends, label, roots);
+        return card;
+    }
+
+    /// <summary>На широком экране инспектор рядом с сеткой; на узком — после неё.</summary>
+    public static bool UseSideInspector(double availableWidth) =>
+        double.IsFinite(availableWidth) && availableWidth >= 1060d;
+
+    private void UpdateInventoryLayout(double availableWidth)
+    {
+        bool side = _inspector.IsVisible && UseSideInspector(availableWidth);
+        if (side == _sideInspector) return;
+        _sideInspector = side;
+        if (side)
+        {
+            _inventoryLayout.ColumnDefinitions = new ColumnDefinitions("*,368");
+            _inventoryLayout.RowDefinitions = new RowDefinitions("Auto");
+            _inventoryLayout.ColumnSpacing = 12;
+            Grid.SetRow(_inspector, 0);
+            Grid.SetColumn(_inspector, 1);
+        }
+        else
+        {
+            _inventoryLayout.ColumnDefinitions = new ColumnDefinitions("*");
+            _inventoryLayout.RowDefinitions = new RowDefinitions("Auto,Auto");
+            _inventoryLayout.ColumnSpacing = 0;
+            Grid.SetRow(_inspector, 1);
+            Grid.SetColumn(_inspector, 0);
+        }
+    }
+
+    private void CloseInspector()
+    {
+        _activeMappingRead?.Cancel();
+        _selectedCard?.Classes.Remove("inventory-selected");
+        _selectedCard = null;
+        _inspector.Child = null;
+        _inspector.IsVisible = false;
+        UpdateInventoryLayout(_inventoryLayout.Bounds.Width);
+    }
+
+    private void SelectVolume(Border card, VolumeInventoryEntry volume, VolumeCapacityHistoryResult? history,
+        IReadOnlyDictionary<string, VolumeCapacityTrend> trends, string label, string roots)
+    {
+        if (!_attached || _activeRead is not null || !_rows.Children.Contains(card)) return;
+        if (ReferenceEquals(_selectedCard, card)) { _inspector.BringIntoView(); return; }
+        CloseInspector();
+        _selectedCard = card;
+        card.Classes.Add("inventory-selected");
+        var inspectorContent = new StackPanel { Spacing = 12 };
+        var close = new Button { Content = L("Закрыть", "Close"), HorizontalAlignment = HorizontalAlignment.Right };
+        close.Classes.Add("secondary-btn");
+        close.Click += (_, _) => { CloseInspector(); card.BringIntoView(); };
+        inspectorContent.Children.Add(close);
+        inspectorContent.Children.Add(StyledText(label, "inventory-volume-title"));
+        inspectorContent.Children.Add(StyledText(roots, "inventory-mount"));
+        inspectorContent.Children.Add(StyledText($"{volume.FileSystem ?? "—"}  ·  {Kind(volume.Kind)}  ·  {Availability(volume.Availability)}", "inventory-secondary"));
+        inspectorContent.Children.Add(StyledText(L($"Всего: {Capacity(volume.TotalBytes)}", $"Total: {Capacity(volume.TotalBytes)}"), "inventory-secondary"));
+        inspectorContent.Children.Add(StyledText(L($"Занято: {Capacity(volume.UsedBytes)}", $"Used: {Capacity(volume.UsedBytes)}"), "inventory-secondary"));
+        inspectorContent.Children.Add(StyledText(L($"Свободно: {Capacity(volume.FreeBytes)}", $"Free: {Capacity(volume.FreeBytes)}"), "inventory-secondary"));
+        if (volume.AvailableBytes.HasValue && volume.AvailableBytes != volume.FreeBytes)
+            inspectorContent.Children.Add(StyledText(L($"Доступно пользователю: {Capacity(volume.AvailableBytes)}",
+                $"Available to user: {Capacity(volume.AvailableBytes)}"), "inventory-secondary"));
         bool windowsLocal = OperatingSystem.IsWindows() && (volume.Kind is VolumeInventoryKind.Fixed or VolumeInventoryKind.Removable)
             && WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volume.LogicalId, out _);
         bool linuxLocal = OperatingSystem.IsLinux() && volume.MountPaths.Count == 1 &&
@@ -299,7 +393,7 @@ public sealed class VolumeInventoryView : UserControl
                 metadata.Children.Add(temperaturePanel);
             }
             // Раскрытие само по себе не запускает аппаратный запрос.
-            row.Children.Add(Section(L("Сведения и датчики", "Details and sensors"), metadata));
+            inspectorContent.Children.Add(Section(L("Сведения и датчики", "Details and sensors"), metadata));
         }
         if (_history is not null && VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var historyKey))
         {
@@ -314,15 +408,19 @@ public sealed class VolumeInventoryView : UserControl
                     historySection.Content = new VolumeCapacityHistoryView(volume, history,
                         trends.TryGetValue(historyKey, out var trend) ? trend : null, showHeading: false);
             };
-            row.Children.Add(historySection);
+            inspectorContent.Children.Add(historySection);
         }
-        var card = new Border
-        {
-            Child = row, Padding = new Thickness(16), Margin = new Thickness(0, 0, 12, 12),
-            VerticalAlignment = VerticalAlignment.Top
-        };
-        card.Classes.Add("card");
-        return card;
+
+        _inspector.Child = inspectorContent;
+        _inspector.IsVisible = true;
+        UpdateInventoryLayout(_inventoryLayout.Bounds.Width);
+        // Переход к выбранным подробностям только по явному действию пользователя.
+        if (!UseSideInspector(_inventoryLayout.Bounds.Width))
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_selectedCard, card) && _inspector.IsVisible)
+                    _inspector.BringIntoView();
+            }, Avalonia.Threading.DispatcherPriority.Loaded);
     }
 
     private async Task LoadMappingAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock detail, StackPanel temperaturePanel)

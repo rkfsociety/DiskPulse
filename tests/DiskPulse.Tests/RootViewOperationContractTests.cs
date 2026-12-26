@@ -158,11 +158,36 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("historySection.Expanding += (_, _) =>", view);
         Assert.Contains("new VolumeCapacityHistoryView(volume, history,", view);
         Assert.Contains("trends.TryGetValue(historyKey, out var trend) ? trend : null, showHeading: false)", view);
-        string expand = Section(view, "historySection.Expanding += (_, _) =>", "row.Children.Add(historySection);");
+        string expand = Section(view, "historySection.Expanding += (_, _) =>", "inspectorContent.Children.Add(historySection);");
         Assert.DoesNotContain("_service.Read(", expand);
         Assert.DoesNotContain("_history.Read(", expand);
         Assert.DoesNotContain("_history.Record(", expand);
         Assert.DoesNotContain("RecoverBackup(", view);
+    }
+
+    [Fact]
+    public void VolumeDetails_UseSingleInspectorAndNeverPollOnSelection()
+    {
+        var source = Source("VolumeInventoryView.cs");
+        Assert.Contains("open.Click += (_, _) => SelectVolume(card, volume, history, trends, label, roots)", source);
+        var select = Section(source, "private void SelectVolume(", "private async Task LoadMappingAsync");
+        Assert.Contains("CloseInspector();", select);
+        Assert.Contains("_selectedCard = card;", select);
+        Assert.Contains("_inspector.Child = inspectorContent;", select);
+        Assert.Contains("if (!_attached || _activeRead is not null || !_rows.Children.Contains(card)) return;", select);
+        Assert.Contains("button.Click += async", select);
+        Assert.DoesNotContain("_service.Read(", select);
+        Assert.DoesNotContain("_history.Read(", select);
+        Assert.DoesNotContain("_history.Record(", select);
+        var close = Section(source, "private void CloseInspector()", "private void SelectVolume(");
+        Assert.Contains("_activeMappingRead?.Cancel();", close);
+        Assert.Contains("_selectedCard?.Classes.Remove(\"inventory-selected\");", close);
+        Assert.Contains("_inspector.Child = null;", close);
+        Assert.Contains("_inspector.IsVisible = false;", close);
+        Assert.Contains("CloseInspector();\n        _rows.Children.Clear();", source);
+        var render = Section(source, "private Control Render(", "public static bool UseSideInspector(");
+        Assert.DoesNotContain("new VolumeCapacityHistoryView", render);
+        Assert.DoesNotContain("LoadMappingAsync(", render);
     }
 
     [Fact]
