@@ -22,10 +22,11 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Func<VolumeInventoryEntry, string, string, VolumeFileIndexSearchFilter, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> _sizeCandidates;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexLargestFilesResult>> _largestFiles;
     private readonly Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _sameSizePage;
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
-    private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new();
+    private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new(), _largest = new();
     private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox _searchFilter = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
@@ -58,6 +59,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<VolumeInventoryEntry, string, string, VolumeFileIndexSearchFilter, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> sizeCandidates,
+        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexLargestFilesResult>> largestFiles,
         Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
         Func<CancellationToken, Task<string>> clear)
     {
@@ -66,6 +68,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _search = search;
         _browse = browse;
         _sizeCandidates = sizeCandidates;
+        _largestFiles = largestFiles;
         _sameSizePage = sameSizePage;
         _clear = clear;
         _preset.ItemsSource = new[]
@@ -79,6 +82,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _find.Content = L("Найти в снимке", "Search snapshot");
         _browseRoot.Content = L("Папки снимка", "Browse snapshot");
         _candidateGroups.Content = L("Похожие размеры", "Same-size candidates");
+        _largest.Content = L("Крупнейшие файлы", "Largest files");
         _up.Content = L("↑ Уровень выше", "↑ Parent folder");
         _clearIndex.Content = L("Удалить сохранённый снимок", "Clear saved snapshot");
         _cancel.Content = L("Отменить", "Cancel");
@@ -90,7 +94,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Avalonia.Automation.AutomationProperties.SetName(_searchFilter,
             L("Фильтр записей снимка", "Snapshot record filter"));
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -103,6 +107,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         var queryActions = new WrapPanel { Orientation = Orientation.Horizontal };
         queryActions.Children.Add(_find);
         queryActions.Children.Add(_browseRoot);
+        queryActions.Children.Add(_largest);
         queryActions.Children.Add(_candidateGroups);
         queryBar.Children.Add(queryActions);
         _folderNavigation.Children.Add(_folderText);
@@ -146,6 +151,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
         _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
         _candidateGroups.Click += (_, _) => _ = ShowSizeCandidatesAsync();
+        _largest.Click += (_, _) => _ = ShowLargestFilesAsync();
         _up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor);
         _previous.Click += (_, _) => _ = MovePageAsync(Math.Max(0, _offset - PageSize));
         _next.Click += (_, _) => _ = MovePageAsync(_offset + PageSize);
@@ -231,6 +237,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _find.IsEnabled = CanSelect && CurrentSearchFilter.HasValue;
         _browseRoot.IsEnabled = CanSelect;
         _candidateGroups.IsEnabled = CanSelect;
+        _largest.IsEnabled = CanSelect;
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
         _query.IsEnabled = CanSelect;
         _clearIndex.IsEnabled = Ready;
@@ -344,6 +351,33 @@ internal sealed class VolumeFileIndexPanel : UserControl
         : _browseMode
             ? BrowseAsync(offset, _folder, _descriptor)
             : SearchAsync(offset, _lastQuery, _lastSearchFilter, _descriptor);
+
+    private async Task ShowLargestFilesAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и поиск крупнейших файлов…", "Validating snapshot and finding largest files…");
+            var result = await _largestFiles(volume, mount, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot) return;
+            _status.Text += " · " + Describe(snapshot);
+            _range.Text = L(
+                $"Крупнейшие файлы во всём сохранённом снимке (без текстового фильтра): {result.Files.Count:N0} из {result.ObservedFileRecords:N0} записей. По логической длине, не по физически занятому месту.",
+                $"Largest files across the saved snapshot (without text filter): {result.Files.Count:N0} of {result.ObservedFileRecords:N0} records. By logical length, not physical allocation.");
+            if (!snapshot.Complete)
+                _range.Text += "\n" + L("Неполный снимок: другие файлы могли быть пропущены.", "Partial snapshot: other files may have been missed.");
+            // Не устанавливаем _descriptor для пагинации: это отдельный
+            // ограниченный список, а не страница текстового поиска.
+            foreach (var item in result.Files) AddIndexRow(item, snapshot);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
 
     private async Task ShowSizeCandidatesAsync()
     {

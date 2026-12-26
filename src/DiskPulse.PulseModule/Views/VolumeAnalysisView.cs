@@ -124,6 +124,14 @@ public sealed class VolumeAnalysisView : UserControl
                     var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
                     return await index.FindVolumeSizeCandidatesAsync(volume, mount, cancellationToken: ct);
                 }, ct),
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return VolumeFileIndexLargestFilesResult.Unavailable(folderState.Value);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.FindVolumeLargestFilesAsync(volume, mount, cancellationToken: ct);
+                }, ct),
                 (volume, mount, length, offset, pageSize, ct) => Task.Run(async () =>
                 {
                     var folderState = ExistingIndexDirectory(indexDirectory);

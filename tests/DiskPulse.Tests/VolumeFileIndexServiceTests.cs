@@ -54,6 +54,96 @@ public sealed class VolumeFileIndexServiceTests : IDisposable
         Service.SearchAsync(Entry(), Mount, Inventory, query, maxResults);
 
     [Fact]
+    public async Task LargestFilesKeepsExactTop100AcrossWholeSnapshotWithOrdinalTies()
+    {
+        var records = Enumerable.Range(0, 900).Select(n => FileRow($"small/{n:D4}.bin", n))
+            .Concat(Enumerable.Range(0, 130).Reverse().Select(n => FileRow($"big/{n:D3}.bin", 10_000)))
+            .Concat([DirectoryRow("folder"), FileRow("Zero", 0), FileRow("big/A.bin", 10_000),
+                FileRow("big/a.bin", 10_000), FileRow("largest.bin", 99_999),
+                FileRow("big/001.bin", 10_000)])
+            .ToArray();
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save(records)).Status);
+        var result = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        var second = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, result.Status);
+        Assert.Equal(records.LongCount(r => r.Kind == VolumeTraversalEntryKind.File), result.ObservedFileRecords);
+        Assert.Equal(100, result.Files.Count);
+        Assert.Equal(records.Where(r => r.Kind == VolumeTraversalEntryKind.File)
+            .OrderByDescending(r => r.LogicalBytes).ThenBy(r => r.RelativePath, StringComparer.Ordinal)
+            .Take(100).Select(r => r.RelativePath), result.Files.Select(r => r.RelativePath));
+        Assert.Equal("largest.bin", result.Files[0].RelativePath);
+        Assert.Equal(2, result.Files.Count(r => r.RelativePath == "big/001.bin"));
+        Assert.Equal(result.Snapshot, second.Snapshot);
+        Assert.Equal(result.Files.ToArray(), second.Files.ToArray());
+    }
+
+    [Fact]
+    public async Task LargestFilesRetainsPartialStatusZeroLengthAndExactCaseOrder()
+    {
+        var written = await Service.SaveAsync(Entry(), Mount, Inventory,
+            Producer([DirectoryRow("folder"), FileRow("a", 9), FileRow("A", 9), FileRow("empty", 0)],
+                VolumeTraversalEndReason.EntryLimit));
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, written.Status);
+        var result = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, result.Status);
+        Assert.False(result.Snapshot!.Complete);
+        Assert.Equal(3L, result.ObservedFileRecords);
+        Assert.Equal(new[] { "A", "a", "empty" }, result.Files.Select(f => f.RelativePath));
+        Assert.Equal<long?>(0, result.Files[^1].LogicalBytes);
+    }
+
+    [Fact]
+    public async Task LargestFilesDoesNotPublishBeforeIntegrityAndFreshIdentityChecks()
+    {
+        await Save([FileRow("synthetic-large", 9)]);
+        int reads = 0;
+        var mismatch = await Service.FindLargestFilesAsync(Entry(), Mount,
+            _ => new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true));
+        Assert.Equal(2, reads);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, mismatch.Status);
+        Assert.Empty(mismatch.Files);
+        Assert.Null(mismatch.Snapshot);
+        Assert.Equal(0L, mismatch.ObservedFileRecords);
+
+        using var cts = new CancellationTokenSource();
+        reads = 0;
+        var cancelled = await Service.FindLargestFilesAsync(Entry(), Mount, token =>
+        {
+            if (++reads == 2) cts.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Inventory(token);
+        }, cts.Token);
+        Assert.Equal(2, reads);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Null(cancelled.Snapshot);
+        Assert.Empty(cancelled.Files);
+        Assert.Equal(0L, cancelled.ObservedFileRecords);
+
+        var bytes = File.ReadAllBytes(Primary);
+        bytes[^1] ^= 0xFF;
+        File.WriteAllBytes(Primary, bytes);
+        var corrupt = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, corrupt.Status);
+        Assert.Null(corrupt.Snapshot);
+        Assert.Empty(corrupt.Files);
+        Assert.Equal(0L, corrupt.ObservedFileRecords);
+    }
+
+    [Fact]
+    public async Task LargestFilesDistinguishesEmptySnapshotFromNoSnapshot()
+    {
+        var missing = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.Empty, missing.Status);
+        Assert.Null(missing.Snapshot);
+        await Save([DirectoryRow("folder")]);
+        var folders = await Service.FindLargestFilesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, folders.Status);
+        Assert.NotNull(folders.Snapshot);
+        Assert.Empty(folders.Files);
+        Assert.Equal(0L, folders.ObservedFileRecords);
+    }
+
+    [Fact]
     public async Task PersistsOnlyCanonicalRelativePathsAndLogicalMetadataAndReturnsBoundedMatches()
     {
         var entries = new[] { DirectoryRow("Folder"), FileRow(@"Folder\Item.txt", 12), FileRow("Folder/Second.txt", 30) };
