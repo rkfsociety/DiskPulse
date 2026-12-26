@@ -184,7 +184,7 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("_selectedCard?.Classes.Remove(\"inventory-selected\");", close);
         Assert.Contains("_inspector.Child = null;", close);
         Assert.Contains("_inspector.IsVisible = false;", close);
-        Assert.Contains("CloseInspector();\n        _rows.Children.Clear();", source);
+        Assert.Contains("CloseInspector();\n        _rows.Children.Clear();", source.Replace("\r\n", "\n", StringComparison.Ordinal));
         var render = Section(source, "private Control Render(", "public static bool UseSideInspector(");
         Assert.DoesNotContain("new VolumeCapacityHistoryView", render);
         Assert.DoesNotContain("LoadMappingAsync(", render);
