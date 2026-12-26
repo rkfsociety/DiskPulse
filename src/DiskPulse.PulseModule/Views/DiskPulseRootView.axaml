@@ -30,6 +30,14 @@
                         </StackPanel>
                     </Button>
 
+                    <Button x:Name="VolumeInventoryNavButton" Classes="nav-btn" Click="VolumeInventoryNavigation_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <PathIcon Width="15" Height="15" Foreground="{Binding $parent[Button].Foreground}"
+                                      Data="M 3,2 H 13 L 15,10 V 14 H 1 V 10 Z M 1,10 H 15 M 11,12 H 13" />
+                            <TextBlock x:Name="VolumeInventoryNavLabel" Text="Накопители" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
                     <Button x:Name="ProgramsNavButton" Classes="nav-btn" Click="ProgramsNavigation_Click">
                         <StackPanel Orientation="Horizontal" Spacing="10">
                             <PathIcon Width="15" Height="15" Foreground="{Binding $parent[Button].Foreground}"

@@ -70,6 +70,17 @@ public sealed class RootViewOperationContractTests
     }
 
     [Fact]
+    public void ReadOnlyInventory_HasIndependentNavigationInBothHosts()
+    {
+        var source = Source("DiskPulseRootView.axaml.cs");
+        Assert.Contains("HomeNavButton, VolumeInventoryNavButton, ProgramsNavButton", source);
+        var navigation = Section(source, "private void VolumeInventoryNavigation_Click", "private void ProgramsNavigation_Click");
+        Assert.Contains("ShowSubView(new VolumeInventoryView());", navigation);
+        Assert.DoesNotContain("_selectedDrives =", navigation);
+        Assert.DoesNotContain("_scanService", navigation);
+    }
+
+    [Fact]
     public void HomeView_FillsAvailableWidthWithoutFixedMaximum()
     {
         var document = XDocument.Parse(Source("DiskPulseRootView.axaml"));

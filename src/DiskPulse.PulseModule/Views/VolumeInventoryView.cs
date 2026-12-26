@@ -1,0 +1,173 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Cleaner;
+
+namespace DiskPulse.PulseModule.Views;
+
+/// <summary>Read-only storage inventory. This view cannot alter cleanup selection or data.</summary>
+public sealed class VolumeInventoryView : UserControl
+{
+    private readonly VolumeInventoryService _service = new();
+    private readonly StackPanel _rows = new() { Spacing = 8 };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
+    private readonly Button _refresh = new() { HorizontalAlignment = HorizontalAlignment.Left };
+    private CancellationTokenSource? _activeRead;
+    private bool _attached;
+
+    private static bool Russian => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+    private static string L(string ru, string en) => Russian ? ru : en;
+    internal static string NavigationLabel => L("Накопители", "Drives");
+
+    public VolumeInventoryView()
+    {
+        _refresh.Content = L("Обновить список", "Refresh volumes");
+        _refresh.Classes.Add("secondary-btn");
+        var title = new TextBlock { Text = L("Все обнаруженные тома", "Detected volumes"), FontSize = 18, FontWeight = FontWeight.SemiBold };
+        var description = new TextBlock
+        {
+            Text = L("Только чтение. Включение тома в этот список не разрешает очистку. Тип — логический; модель накопителя, SMART и интерфейс пока недоступны. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
+                "Read-only. Appearing here does not authorize cleanup. Type describes the logical volume; physical drive model, SMART and interface are not available yet. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."),
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+        };
+        var content = new StackPanel { Spacing = 8, Margin = new Thickness(20) };
+        content.Children.Add(title);
+        content.Children.Add(description);
+        content.Children.Add(_refresh);
+        content.Children.Add(_status);
+        content.Children.Add(_rows);
+        Content = new ScrollViewer
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+        };
+
+        _refresh.Click += (_, _) => _ = ReloadAsync();
+        AttachedToVisualTree += (_, _) =>
+        {
+            _attached = true;
+            _ = ReloadAsync();
+        };
+        DetachedFromVisualTree += (_, _) =>
+        {
+            _attached = false;
+            _activeRead?.Cancel();
+        };
+    }
+
+    private async Task ReloadAsync()
+    {
+        if (!_attached || _activeRead is not null) return;
+        using var cts = new CancellationTokenSource();
+        _activeRead = cts;
+        _refresh.IsEnabled = false;
+        _status.Text = L("Получение сведений о томах…", "Reading volume metadata…");
+        _rows.Children.Clear();
+        try
+        {
+            // The OS may take time on a disconnected device; never block Avalonia's UI thread.
+            var snapshot = await Task.Run(() => _service.Read(cts.Token), cts.Token);
+            if (!_attached || cts.IsCancellationRequested) return;
+            foreach (var volume in snapshot.Volumes)
+                _rows.Children.Add(Render(volume));
+            _status.Text = snapshot.Volumes.Count == 0
+                ? L("Доступных сведений о томах нет.", "No volume information is available.")
+                : L($"Найдено: {snapshot.Volumes.Count}. Проверено: {snapshot.ObservedAt:g}.",
+                    $"Detected: {snapshot.Volumes.Count}. Checked: {snapshot.ObservedAt:g}.");
+            if (!snapshot.Complete)
+                _status.Text += " " + L("Список может быть неполным.", "The list may be incomplete.");
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && !cts.IsCancellationRequested)
+                _status.Text = L("Не удалось получить сведения. Повторите проверку.", "Volume metadata is unavailable. Try again.");
+        }
+        finally
+        {
+            _activeRead = null;
+            if (_attached)
+            {
+                _refresh.IsEnabled = true;
+                // Reattachment during cancellation must not reuse stale results.
+                if (cts.IsCancellationRequested) _ = ReloadAsync();
+            }
+        }
+    }
+
+    private static Control Render(VolumeInventoryEntry volume)
+    {
+        var roots = volume.MountPaths.Count > 0
+            ? string.Join(" · ", volume.MountPaths)
+            : L("Точка монтирования отсутствует", "No mount point");
+        var title = new TextBlock
+        {
+            Text = $"{volume.Label ?? "—"}  •  {roots}",
+            FontWeight = FontWeight.SemiBold,
+            TextWrapping = TextWrapping.Wrap
+        };
+        var detail = new TextBlock
+        {
+            Text = $"{volume.FileSystem ?? "—"}  •  {Kind(volume.Kind)}  •  {Availability(volume.Availability)}",
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+        };
+        var capacity = new TextBlock
+        {
+            Text = L($"Всего: {Capacity(volume.TotalBytes)}  •  Занято: {Capacity(volume.UsedBytes)}  •  Свободно: {Capacity(volume.FreeBytes)}",
+                $"Total: {Capacity(volume.TotalBytes)}  •  Used: {Capacity(volume.UsedBytes)}  •  Free: {Capacity(volume.FreeBytes)}"),
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (volume.TotalBytes is long total && total > 0 && volume.UsedBytes is long used)
+            capacity.Text += $"  ({used * 100d / total:0.#}%)";
+
+        var row = new StackPanel { Spacing = 4 };
+        row.Children.Add(title);
+        row.Children.Add(detail);
+        row.Children.Add(capacity);
+        if (volume.AvailableBytes.HasValue && volume.AvailableBytes != volume.FreeBytes)
+            row.Children.Add(new TextBlock
+            {
+                Text = L($"Доступно пользователю: {Capacity(volume.AvailableBytes)}",
+                    $"Available to user: {Capacity(volume.AvailableBytes)}"),
+                TextWrapping = TextWrapping.Wrap
+            });
+        if (volume.MountPaths.Count == 0 || !string.IsNullOrEmpty(volume.Source))
+            row.Children.Add(new TextBlock
+            {
+                Text = volume.Source ?? volume.LogicalId,
+                Opacity = 0.7,
+                TextWrapping = TextWrapping.Wrap
+            });
+        return new Border { Child = row, Padding = new Thickness(10), Background = new SolidColorBrush(Color.FromArgb(30, 120, 140, 180)), CornerRadius = new CornerRadius(8) };
+    }
+
+    private static string Capacity(long? bytes)
+    {
+        if (!bytes.HasValue) return "—";
+        string[] units = Russian ? ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"] : ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+        var value = (double)bytes.Value;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        return $"{value:0.#} {units[unit]}";
+    }
+
+    private static string Kind(VolumeInventoryKind kind) => kind switch
+    {
+        VolumeInventoryKind.Fixed => L("Локальный", "Fixed"),
+        VolumeInventoryKind.Removable => L("Съёмный", "Removable"),
+        VolumeInventoryKind.Network => L("Сетевой", "Network"),
+        VolumeInventoryKind.Optical => L("Оптический", "Optical"),
+        VolumeInventoryKind.RamDisk => L("RAM-диск", "RAM disk"),
+        _ => L("Тип неизвестен", "Type unknown")
+    };
+
+    private static string Availability(VolumeInventoryAvailability availability) => availability switch
+    {
+        VolumeInventoryAvailability.Available => L("Доступен", "Available"),
+        VolumeInventoryAvailability.Partial => L("Частичные сведения", "Partial metadata"),
+        VolumeInventoryAvailability.Unavailable => L("Недоступен", "Unavailable"),
+        _ => L("Не проверялся", "Not probed")
+    };
+}

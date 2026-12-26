@@ -53,6 +53,7 @@ public partial class DiskPulseRootView : UserControl
     {
         InitializeComponent();
 
+        VolumeInventoryNavLabel.Text = VolumeInventoryView.NavigationLabel;
         _hostContext = hostContext;
         _isStandaloneHost = isStandaloneHost;
         MakeResponsive(SummaryGrid, "*,*,*", 560);
@@ -63,9 +64,9 @@ public partial class DiskPulseRootView : UserControl
             Sidebar.IsVisible = false;
             RootLayout.ColumnDefinitions[0].Width = new GridLength(0);
             EmbeddedNavigation.IsVisible = true;
-            foreach (var original in new[] { HomeNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
+            foreach (var original in new[] { HomeNavButton, VolumeInventoryNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
             {
-                string label = original == HomeNavButton ? "Главная" : original == ProgramsNavButton ? "Программы" :
+                string label = original == HomeNavButton ? "Главная" : original == VolumeInventoryNavButton ? VolumeInventoryView.NavigationLabel : original == ProgramsNavButton ? "Программы" :
                     original == HistoryNavButton ? "История" : original == SettingsNavButton ? "Настройки" : "Помощь";
                 var button = new Button { Content = label, Margin = new Thickness(0, 0, 8, 8) };
                 button.Classes.Add("secondary-btn");
@@ -414,6 +415,13 @@ public partial class DiskPulseRootView : UserControl
 
     private void HomeNavigation_Click(object? sender, RoutedEventArgs e) => ShowHomeView();
 
+    private void VolumeInventoryNavigation_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_disposed || _isBusy || _preparingCleanup) return;
+        SetActiveNavButton(VolumeInventoryNavButton);
+        ShowSubView(new VolumeInventoryView());
+    }
+
     private void ProgramsNavigation_Click(object? sender, RoutedEventArgs e)
     {
         if (_disposed || _isBusy || _preparingCleanup) return;
@@ -529,7 +537,7 @@ public partial class DiskPulseRootView : UserControl
 
     private void SetActiveNavButton(Button active)
     {
-        foreach (var btn in new[] { HomeNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
+        foreach (var btn in new[] { HomeNavButton, VolumeInventoryNavButton, ProgramsNavButton, HistoryNavButton, SettingsNavButton, HelpNavButton })
         {
             btn.Classes.Set("active", ReferenceEquals(btn, active));
         }
