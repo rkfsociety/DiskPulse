@@ -24,7 +24,7 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         new(path, VolumeTraversalEntryKind.Directory, null, null, null, null, DateTimeOffset.UtcNow);
 
     private Task<VolumeFileIndexWriteResult> Save(VolumeTraversalEntry[] rows,
-        VolumeTraversalEndReason reason = VolumeTraversalEndReason.Exhausted) =>
+        VolumeTraversalEndReason reason = VolumeTraversalEndReason.Exhausted, long skippedLinks = 0) =>
         Service.SaveAsync(Entry(), Mount, Inventory, async (consume, token) =>
         {
             long files = 0, directories = 1, total = 0;
@@ -41,8 +41,8 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
                 }
                 await consume(row, token);
             }
-            return new VolumeTraversalSummary(reason, rows.LongLength, files, directories, total,
-                0, 0, 0, 0, overflow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+            return new VolumeTraversalSummary(reason, rows.LongLength + skippedLinks, files, directories, total,
+                skippedLinks, 0, 0, 0, overflow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
         });
 
     private Task<VolumeFileIndexBrowseResult> Browse(string folder, int page = 100, long offset = 0) =>
@@ -401,6 +401,113 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         var page = await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 9);
         Assert.Equal(VolumeFileIndexStatus.Corrupt, page.Status);
         Assert.Empty(page.Matches);
+    }
+
+    [Fact]
+    public async Task ContentPairPlan_RequiresConsentAndExactCanonicalUniqueObservedRecords()
+    {
+        await Save([Dir("Folder"), FileRow("Folder/a", 7), FileRow("Folder/b", 7), Dir("Folder/dir"),
+            FileRow("Folder/wrong-size", 9)]);
+        var snapshot = Assert.IsType<VolumeFileIndexDescriptor>((await Browse("Folder")).Snapshot);
+        int reads = 0;
+        VolumeInventorySnapshot CountReads(CancellationToken token)
+        {
+            reads++;
+            return Inventory(token);
+        }
+        Task<ContentPairPlanResult> Plan(string first, string second, long length, bool consent = true) =>
+            Service.PlanContentPairAsync(Entry(), Mount, CountReads, snapshot, first, second, length, consent);
+
+        Assert.Equal(ContentPairPlanStatus.ConsentRequired, (await Plan("Folder/a", "Folder/b", 7, false)).Status);
+        Assert.Equal(ContentPairPlanStatus.InvalidSelection, (await Plan("Folder/a", "folder/A", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.InvalidSelection, (await Plan("../escape", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.InvalidSelection, (await Plan("C:/absolute", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.InvalidSelection, (await Plan(@"Folder\a", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.InvalidSelection, (await Plan("Folder/a", "Folder/b", 0)).Status);
+        Assert.Equal(ContentPairPlanStatus.LimitReached, (await Plan("Folder/a", "Folder/b",
+            BoundedContentStreamComparer.MaxLogicalBytes + 1)).Status);
+        Assert.Equal(0, reads);
+
+        var valid = await Plan("Folder/a", "Folder/b", 7);
+        Assert.Equal(ContentPairPlanStatus.Ready, valid.Status);
+        Assert.Equal(2, reads);
+        var pair = Assert.IsType<SavedContentPairPlan>(valid.Pair);
+        Assert.Equal("Folder/a", pair.FirstRelativePath);
+        Assert.Equal("Folder/b", pair.SecondRelativePath);
+        Assert.Equal(7L, pair.ExpectedLength);
+        Assert.Equal(snapshot, pair.Snapshot);
+        Assert.Equal(ContentPairPlanStatus.AmbiguousPath, (await Plan("folder/A", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.PathNotObserved, (await Plan("Folder/missing", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.MetadataMismatch, (await Plan("Folder/dir", "Folder/b", 7)).Status);
+        Assert.Equal(ContentPairPlanStatus.MetadataMismatch, (await Plan("Folder/wrong-size", "Folder/b", 7)).Status);
+    }
+
+    [Fact]
+    public async Task ContentPairPlan_DuplicateOrCaseCollidingRecordsAreAmbiguous()
+    {
+        await Save([FileRow("same", 7), FileRow("same", 7), FileRow("Case", 7),
+            FileRow("case", 7), FileRow("other", 7)]);
+        var snapshot = Assert.IsType<VolumeFileIndexDescriptor>((await Browse("")).Snapshot);
+        foreach (var first in new[] { "same", "Case" })
+        {
+            var result = await Service.PlanContentPairAsync(Entry(), Mount, Inventory, snapshot, first, "other", 7, true);
+            Assert.Equal(ContentPairPlanStatus.AmbiguousPath, result.Status);
+            Assert.Null(result.Pair);
+        }
+    }
+
+    [Fact]
+    public async Task ContentPairPlan_PartialSnapshotCannotInventSkippedLinkOrReparseDescendant()
+    {
+        // Синтетическая запись обхода: reparse/symlink пропущен до открытия.
+        // В индексе нет соответствующего пути, нет и прав на его разрешение.
+        await Save([FileRow("safe-a", 7), FileRow("safe-b", 7)], skippedLinks: 1);
+        var snapshot = Assert.IsType<VolumeFileIndexDescriptor>((await Browse("")).Snapshot);
+        Assert.False(snapshot.Complete);
+        var missing = await Service.PlanContentPairAsync(Entry(), Mount, Inventory, snapshot, "link/target", "safe-a", 7, true);
+        Assert.Equal(ContentPairPlanStatus.PathNotObserved, missing.Status);
+        Assert.Null(missing.Pair);
+        var observed = await Service.PlanContentPairAsync(Entry(), Mount, Inventory, snapshot, "safe-a", "safe-b", 7, true);
+        Assert.Equal(ContentPairPlanStatus.Ready, observed.Status);
+        Assert.False(observed.Pair!.Snapshot.Complete);
+        Assert.Equal<VolumeFileIndexStatus?>(VolumeFileIndexStatus.AvailablePartial, observed.SnapshotStatus);
+    }
+
+    [Fact]
+    public async Task ContentPairPlan_RejectsStaleSnapshotOrVolumeAndWithholdsCancelledCorruptResult()
+    {
+        await Save([FileRow("a", 7), FileRow("b", 7)]);
+        var snapshot = Assert.IsType<VolumeFileIndexDescriptor>((await Browse("")).Snapshot);
+        int reads = 0;
+        var mismatch = await Service.PlanContentPairAsync(Entry(), Mount, _ =>
+            new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true), snapshot, "a", "b", 7, true);
+        Assert.Equal(ContentPairPlanStatus.IndexUnavailable, mismatch.Status);
+        Assert.Equal<VolumeFileIndexStatus?>(VolumeFileIndexStatus.VolumeMismatch, mismatch.SnapshotStatus);
+        Assert.Null(mismatch.Pair);
+
+        using var cts = new CancellationTokenSource();
+        reads = 0;
+        var cancelled = await Service.PlanContentPairAsync(Entry(), Mount, _ =>
+        {
+            if (++reads == 2) cts.Cancel();
+            return Inventory(CancellationToken.None);
+        }, snapshot, "a", "b", 7, true, cts.Token);
+        Assert.Equal(ContentPairPlanStatus.IndexUnavailable, cancelled.Status);
+        Assert.Equal<VolumeFileIndexStatus?>(VolumeFileIndexStatus.Cancelled, cancelled.SnapshotStatus);
+        Assert.Null(cancelled.Pair);
+
+        await Save([FileRow("a", 7), FileRow("c", 7)]);
+        var changed = await Service.PlanContentPairAsync(Entry(), Mount, Inventory, snapshot, "a", "b", 7, true);
+        Assert.Equal(ContentPairPlanStatus.SnapshotChanged, changed.Status);
+        Assert.Null(changed.Pair);
+
+        var bytes = File.ReadAllBytes(Primary);
+        bytes[^1] ^= 0x80;
+        File.WriteAllBytes(Primary, bytes);
+        var corrupt = await Service.PlanContentPairAsync(Entry(), Mount, Inventory, snapshot, "a", "b", 7, true);
+        Assert.Equal(ContentPairPlanStatus.IndexUnavailable, corrupt.Status);
+        Assert.Equal<VolumeFileIndexStatus?>(VolumeFileIndexStatus.Corrupt, corrupt.SnapshotStatus);
+        Assert.Null(corrupt.Pair);
     }
 
     public void Dispose()
