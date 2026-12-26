@@ -1,40 +1,58 @@
 ﻿param(
-    [string]$Version = "1.0.0"
+    [string]$Version = '1.0.0'
 )
+$ErrorActionPreference = 'Stop'
 
-$ErrorActionPreference = "Stop"
+# Контрольная сумма закреплена независимо от сервера и локального кэша.
+# Разрешены только оригинальные пакеты PCPulse, сохранённые в точном Git-коммите.
+switch -CaseSensitive ($Version) {
+    '1.0.0' { $expected = '340e85e56fd8090155646d4ab5567278d0d62947697d97ce992e578d8c9abb2d'; $size = 11878 }
+    '1.0.1' { $expected = '92bacd699844a86055be9d1526f2fb16673d72deec209fe3454b61643943981d'; $size = 11879 }
+    default { throw "Неподдерживаемая версия PCPulse.Contracts: $Version" }
+}
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$packagesDir = Join-Path $repoRoot ".packages/contracts"
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$packagesDir = Join-Path $root '.packages/contracts'
 New-Item -ItemType Directory -Force -Path $packagesDir | Out-Null
-
 $packageFile = "PCPulse.Contracts.$Version.nupkg"
 $destination = Join-Path $packagesDir $packageFile
-$expected = '340e85e56fd8090155646d4ab5567278d0d62947697d97ce992e578d8c9abb2d'
-$tag = "v0.1.2"
-if ($Version -ne '1.0.0') {
-    $tag = "contracts-v$Version"
-    $checksum = Invoke-RestMethod "https://github.com/rkfsociety/PCPulse/releases/download/$tag/$packageFile.sha256"
-    if ($checksum -notmatch '^([0-9a-f]{64})\b') { throw "Invalid SHA-256 for $packageFile" }
-    $expected = $Matches[1]
+$url = "https://raw.githubusercontent.com/rkfsociety/PCPulse/40b4655fdd4b3d38ce4d9733db23c65eaf7c46a4/contracts/packages/$packageFile"
+
+function Test-PackageChecksum([string]$path) {
+    return (Test-Path -LiteralPath $path -PathType Leaf) -and
+        (Get-Item -LiteralPath $path).Length -eq $size -and
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $expected
 }
-if ((Test-Path -LiteralPath $destination -PathType Leaf) -and
-    (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -eq $expected) {
-    Write-Host "PCPulse.Contracts $Version already present at $destination"
+
+if (Test-Path -LiteralPath $destination) {
+    $entry = Get-Item -LiteralPath $destination -Force
+    if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Некорректный путь к локальному пакету PCPulse.Contracts.'
+    }
+}
+if (Test-PackageChecksum $destination) {
+    Write-Host "PCPulse.Contracts $Version уже проверен: $destination"
     exit 0
 }
 
-$url = "https://github.com/rkfsociety/PCPulse/releases/download/$tag/$packageFile"
-Write-Host "Downloading $url ..."
-$temp = "$destination.$PID.tmp"
+# Загружаем в уникальный файл в том же каталоге, не затрагивая существующий пакет.
+# Публикация в локальный кэш только после проверки размера и SHA-256.
+$temp = "$destination.$([Guid]::NewGuid().ToString('N')).tmp"
+$owned = $false
 try {
-    Invoke-WebRequest -Uri $url -OutFile $temp -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $expected) {
-        throw "SHA-256 verification failed for $packageFile."
+    [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+    $owned = $true
+    Write-Host "Downloading $url ..."
+    Invoke-WebRequest -Uri $url -OutFile $temp -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 60
+    if (!(Test-PackageChecksum $temp)) { throw "SHA-256 или размер не совпадает: $packageFile" }
+    if ([IO.File]::Exists($destination)) {
+        [IO.File]::Replace($temp, $destination, [NullString]::Value)
+    } else {
+        [IO.File]::Move($temp, $destination)
     }
-    Move-Item -LiteralPath $temp -Destination $destination -Force
 } finally {
-    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
+    if ($owned -and [IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
 }
 
-Write-Host "Saved: $destination"
+if (!(Test-PackageChecksum $destination)) { throw "Локальный пакет не прошёл контрольную проверку: $packageFile" }
+Write-Host "Verified $packageFile in $packagesDir."

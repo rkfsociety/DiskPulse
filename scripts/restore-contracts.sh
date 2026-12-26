@@ -2,31 +2,40 @@
 set -euo pipefail
 
 VERSION="${1:-1.0.0}"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-PACKAGES_DIR="$REPO_ROOT/.packages/contracts"
-mkdir -p "$PACKAGES_DIR"
+# Оригинальные пакеты и независимые контрольные суммы из точного Git-коммита.
+case "$VERSION" in
+  1.0.0) EXPECTED="340e85e56fd8090155646d4ab5567278d0d62947697d97ce992e578d8c9abb2d"; SIZE=11878 ;;
+  1.0.1) EXPECTED="92bacd699844a86055be9d1526f2fb16673d72deec209fe3454b61643943981d"; SIZE=11879 ;;
+  *) echo "Unsupported PCPulse.Contracts version: $VERSION" >&2; exit 1 ;;
+esac
 
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PACKAGES_DIR="$ROOT_DIR/.packages/contracts"
+mkdir -p "$PACKAGES_DIR"
 PACKAGE_FILE="PCPulse.Contracts.$VERSION.nupkg"
 DESTINATION="$PACKAGES_DIR/$PACKAGE_FILE"
-EXPECTED="340e85e56fd8090155646d4ab5567278d0d62947697d97ce992e578d8c9abb2d"
-TAG="v0.1.2"
-if [[ "$VERSION" != "1.0.0" ]]; then
-  TAG="contracts-v$VERSION"
-  EXPECTED="$(curl -fsSL "https://github.com/rkfsociety/PCPulse/releases/download/$TAG/$PACKAGE_FILE.sha256" | awk '{print tolower($1)}')"
-  [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 for $PACKAGE_FILE" >&2; exit 1; }
+URL="https://raw.githubusercontent.com/rkfsociety/PCPulse/40b4655fdd4b3d38ce4d9733db23c65eaf7c46a4/contracts/packages/$PACKAGE_FILE"
+
+verify_package() {
+  [[ -f "$1" ]] && [[ "$(wc -c < "$1")" -eq "$SIZE" ]] &&
+    [[ "$(sha256sum "$1" | cut -d ' ' -f1)" == "$EXPECTED" ]]
+}
+
+if [[ -L "$DESTINATION" ]] || { [[ -e "$DESTINATION" ]] && [[ ! -f "$DESTINATION" ]]; }; then
+  echo "Invalid local PCPulse.Contracts package path" >&2; exit 1
 fi
-if [[ -s "$DESTINATION" ]] && [[ "$(sha256sum "$DESTINATION" | cut -d ' ' -f1)" == "$EXPECTED" ]]; then
-  echo "PCPulse.Contracts $VERSION already present at $DESTINATION"
+if verify_package "$DESTINATION"; then
+  echo "PCPulse.Contracts $VERSION already present and verified."
   exit 0
 fi
 
-URL="https://github.com/rkfsociety/PCPulse/releases/download/$TAG/$PACKAGE_FILE"
-echo "Downloading $URL ..."
+# Временный файл создаётся в том же каталоге для атомарного переименования.
 TEMP="$(mktemp "$DESTINATION.XXXXXX")"
-trap 'rm -f "$TEMP"' EXIT
-curl -fsSL "$URL" -o "$TEMP"
-echo "$EXPECTED  $TEMP" | sha256sum -c -
-mv -f "$TEMP" "$DESTINATION"
-
-echo "Saved: $DESTINATION"
+trap 'rm -f -- "$TEMP"' EXIT
+curl --proto '=https' --max-time 60 --max-filesize "$SIZE" -fsS "$URL" -o "$TEMP"
+if ! verify_package "$TEMP"; then
+  echo "SHA-256 or size verification failed for $PACKAGE_FILE" >&2; exit 1
+fi
+mv -f -- "$TEMP" "$DESTINATION"
+verify_package "$DESTINATION" || { echo "Local package failed verification" >&2; exit 1; }
+echo "Verified $PACKAGE_FILE in $PACKAGES_DIR."
