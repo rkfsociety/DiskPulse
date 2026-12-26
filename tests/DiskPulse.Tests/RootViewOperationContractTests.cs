@@ -148,7 +148,14 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("_refresh.Click += (_, _) => _ = ReloadAsync(recordObservation: true)", view);
         Assert.Contains("bool recordObservation = false", view);
         Assert.Contains("recordObservation ? _history.Record(observed, now) : _history.Read(now)", view);
-        Assert.Contains("new VolumeCapacityHistoryView(volume, history)", view);
+        Assert.Contains("_history = VolumeCapacityHistoryService.FromDataDirectory(dataDirectory)", view);
+        Assert.Contains("_ = ReloadAsync();", view);
+        Assert.Equal(1, view.Split("_history.Record(", StringSplitOptions.None).Length - 1);
+        Assert.Contains("VolumeCapacityTrendService.GetFreshUniqueVolumeKeys(observed, estimateAt)", view);
+        Assert.Contains("!unique.Contains(key)", view);
+        Assert.Contains("VolumeCapacityTrendService.Estimate(volume, selectedHistory, estimateAt, verifiedUniqueInventory: true)", view);
+        Assert.Contains("VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var historyKey)", view);
+        Assert.Contains("new VolumeCapacityHistoryView(volume, history, trends.TryGetValue(historyKey, out var trend) ? trend : null)", view);
         Assert.DoesNotContain("RecoverBackup(", view);
     }
 
