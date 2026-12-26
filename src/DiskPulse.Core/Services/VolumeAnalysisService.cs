@@ -13,7 +13,15 @@ public enum VolumeFileClass
     Archives,
     TemporaryOrLogType,
     Other,
-    Unknown
+    Unknown,
+    GameLocation,
+    CacheLocation,
+    SourceCode,
+    CadModel,
+    VirtualDisk,
+    Database,
+    Installer,
+    BackupType
 }
 
 public sealed record VolumeAnalysisCategory(
@@ -23,7 +31,15 @@ public sealed record VolumeAnalysisCategory(
     long LogicalBytesByName,
     bool LogicalSizeOverflow);
 
-public sealed record VolumeAnalysisFile(string RelativePath, long LogicalBytesByName);
+// Возраст определяется по времени последней записи, а не последнего
+// открытия. Метки из будущего и отсутствующие значения не угадываем.
+public enum VolumeFileAge { Under30Days, From30To89Days, From90To179Days, AtLeast180Days, Unknown }
+
+public sealed record VolumeAnalysisAge(VolumeFileAge Age, long ObservedFiles,
+    long KnownLogicalFiles, long LogicalBytesByName, bool LogicalSizeOverflow);
+
+public sealed record VolumeAnalysisFile(string RelativePath, long LogicalBytesByName,
+    VolumeFileClass Class = VolumeFileClass.Other);
 public sealed record VolumeAnalysisFolder(
     string RelativePath, long ObservedFiles, long KnownLogicalFiles,
     long LogicalBytesByName, bool LogicalSizeOverflow);
@@ -42,6 +58,8 @@ public sealed record VolumeAnalysisResult(
     bool LogicalSizeOverflow)
 {
     public long? AllocatedBytes => null;
+    // Независимая группировка тех же наблюдений: не складывается с категориями.
+    public IReadOnlyList<VolumeAnalysisAge> Ages { get; init; } = Array.Empty<VolumeAnalysisAge>();
     public bool IsPartial => !Traversal.HasCompleteCoverage || UnknownLogicalFiles != 0 || LogicalSizeOverflow;
 }
 
@@ -130,6 +148,7 @@ public sealed class VolumeAnalysisService
 internal sealed class VolumeAnalysisAccumulator
 {
     private const int TopCount = 100;
+    private static readonly DateTimeOffset MinimumMeaningfulWriteTime = new(1601, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly StringComparer StablePathOrder = StringComparer.Ordinal;
     private static readonly StringComparison LocationComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -193,6 +212,7 @@ internal sealed class VolumeAnalysisAccumulator
     }
 
     private readonly Counter[] _categories = Enum.GetValues<VolumeFileClass>().Select(_ => new Counter()).ToArray();
+    private readonly Counter[] _ages = Enum.GetValues<VolumeFileAge>().Select(_ => new Counter()).ToArray();
     private readonly Top<VolumeAnalysisFile> _files = new(f => f.LogicalBytesByName, f => f.RelativePath);
     private readonly Top<VolumeAnalysisFolder> _folders = new(f => f.LogicalBytesByName, f => f.RelativePath);
     private string? _activeFolder;
@@ -245,12 +265,13 @@ internal sealed class VolumeAnalysisAccumulator
         long? length = entry.LogicalBytes is >= 0 ? entry.LogicalBytes : null;
         var category = length.HasValue ? Classify(path) : VolumeFileClass.Unknown;
         _categories[(int)category].Add(length);
+        _ages[(int)ClassifyAge(entry.LastWriteUtc, entry.ObservedAtUtc)].Add(length);
         _activeFolderCounts?.Add(length);
         if (length.HasValue)
         {
             // A hard-linked name is still a separately observed logical path.
             // Neither file identity nor allocated bytes is used in this sum.
-            _files.Add(new VolumeAnalysisFile(path, length.Value));
+            _files.Add(new VolumeAnalysisFile(path, length.Value, category));
         }
         else _unknownFiles++;
     }
@@ -266,39 +287,78 @@ internal sealed class VolumeAnalysisAccumulator
             return new VolumeAnalysisCategory(c, count.ObservedFiles, count.KnownLogicalFiles,
                 count.LogicalBytes, count.Overflow);
         }).ToArray();
+        var ages = Enum.GetValues<VolumeFileAge>().Select(a =>
+        {
+            var count = _ages[(int)a];
+            return new VolumeAnalysisAge(a, count.ObservedFiles, count.KnownLogicalFiles,
+                count.LogicalBytes, count.Overflow);
+        }).ToArray();
         return new VolumeAnalysisResult(traversal, categories, _files.Sorted(), _folders.Sorted(),
-            _unknownFiles, traversal.LogicalSizeOverflow || categories.Any(c => c.LogicalSizeOverflow));
+            _unknownFiles, traversal.LogicalSizeOverflow || categories.Any(c => c.LogicalSizeOverflow))
+        { Ages = ages };
     }
 
     /// <summary>
     /// One deterministic classification per path. Context locations have
     /// precedence over extensions; these are hints based on names only.
     /// </summary>
+    internal static VolumeFileAge ClassifyAge(DateTimeOffset? lastWriteUtc, DateTimeOffset observedAtUtc)
+    {
+        if (lastWriteUtc is not { } last || last > observedAtUtc) return VolumeFileAge.Unknown;
+        // Минимальная техническая метка не является временем пользовательской записи.
+        if (last <= MinimumMeaningfulWriteTime) return VolumeFileAge.Unknown;
+        TimeSpan age = observedAtUtc - last;
+        if (age < TimeSpan.FromDays(30)) return VolumeFileAge.Under30Days;
+        if (age < TimeSpan.FromDays(90)) return VolumeFileAge.From30To89Days;
+        if (age < TimeSpan.FromDays(180)) return VolumeFileAge.From90To179Days;
+        return VolumeFileAge.AtLeast180Days;
+    }
+
+    private static bool EqualsName(ReadOnlySpan<char> part, string name) =>
+        part.Equals(name.AsSpan(), StringComparison.OrdinalIgnoreCase);
+
     internal static VolumeFileClass Classify(string relativePath)
     {
         ReadOnlySpan<char> remaining = relativePath.AsSpan();
         int split = Separator(remaining);
+        bool applicationRoot = false;
         if (split >= 0)
         {
             var first = remaining[..split];
-            if (first.Equals("Windows".AsSpan(), StringComparison.OrdinalIgnoreCase))
+            if (EqualsName(first, "Windows"))
                 return VolumeFileClass.SystemLocation;
-            if (first.Equals("Program Files".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                first.Equals("Program Files (x86)".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                first.Equals("ProgramData".AsSpan(), StringComparison.OrdinalIgnoreCase))
-                return VolumeFileClass.ApplicationLocation;
+            applicationRoot = EqualsName(first, "Program Files") ||
+                EqualsName(first, "Program Files (x86)") || EqualsName(first, "ProgramData");
         }
-        // Specific development directory names, never generic "bin" or "obj".
+
+        // Проверяем полные компоненты пути, а не произвольное совпадение
+        // подстроки. Это лишь признаки назначения, а не доказательство
+        // владельца файла или возможности безопасно его удалить.
+        ReadOnlySpan<char> previous = default;
+        bool development = false, cache = false, games = false;
         while ((split = Separator(remaining)) >= 0)
         {
             var part = remaining[..split];
-            if (part.Equals(".git".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                part.Equals("node_modules".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                part.Equals(".nuget".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                part.Equals(".gradle".AsSpan(), StringComparison.OrdinalIgnoreCase))
-                return VolumeFileClass.DevelopmentLocation;
+            if (EqualsName(previous, "steamapps") &&
+                (EqualsName(part, "common") || EqualsName(part, "workshop") || EqualsName(part, "shadercache")))
+                games = true;
+            if (EqualsName(part, ".git") || EqualsName(part, "node_modules") ||
+                EqualsName(part, ".nuget") || EqualsName(part, ".gradle") ||
+                EqualsName(part, ".cargo") || EqualsName(part, ".venv"))
+                development = true;
+            if (EqualsName(part, ".cache") || EqualsName(part, "__pycache__") ||
+                (EqualsName(previous, ".npm") && EqualsName(part, "_cacache")))
+                cache = true;
+            previous = part;
             remaining = remaining[(split + 1)..];
         }
+
+        // Признак более конкретного расположения уточняет общий каталог
+        // программ. Системный корень всегда имеет наивысший приоритет.
+        if (games) return VolumeFileClass.GameLocation;
+        if (development) return VolumeFileClass.DevelopmentLocation;
+        if (cache) return VolumeFileClass.CacheLocation;
+        if (applicationRoot) return VolumeFileClass.ApplicationLocation;
 
         return Path.GetExtension(remaining).ToString().ToLowerInvariant() switch
         {
@@ -310,6 +370,15 @@ internal sealed class VolumeAnalysisAccumulator
             ".mp3" or ".wav" or ".flac" or ".ogg" or ".m4a" or ".aac" => VolumeFileClass.Audio,
             ".zip" or ".7z" or ".rar" or ".tar" or ".gz" or ".xz" or ".bz2" or ".iso" => VolumeFileClass.Archives,
             ".tmp" or ".log" or ".dmp" => VolumeFileClass.TemporaryOrLogType,
+            ".cs" or ".fs" or ".rs" or ".go" or ".py" or ".js" or ".ts" or ".jsx" or ".tsx" or
+            ".java" or ".kt" or ".cpp" or ".c" or ".h" or ".hpp" or ".sln" or ".csproj" or
+            ".html" or ".css" or ".swift" or ".rb" or ".php" => VolumeFileClass.SourceCode,
+            ".stl" or ".step" or ".stp" or ".iges" or ".igs" or ".3mf" or ".dwg" or ".dxf" or
+            ".sldprt" or ".sldasm" or ".f3d" or ".fcstd" => VolumeFileClass.CadModel,
+            ".vhd" or ".vhdx" or ".vmdk" or ".vdi" or ".qcow" or ".qcow2" => VolumeFileClass.VirtualDisk,
+            ".db" or ".sqlite" or ".sqlite3" or ".mdb" or ".accdb" => VolumeFileClass.Database,
+            ".msi" or ".msix" or ".appx" or ".deb" or ".rpm" or ".apk" or ".appimage" => VolumeFileClass.Installer,
+            ".bak" or ".backup" or ".bkp" => VolumeFileClass.BackupType,
             _ => VolumeFileClass.Other
         };
     }

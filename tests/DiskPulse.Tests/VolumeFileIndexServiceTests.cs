@@ -1,0 +1,276 @@
+using Xunit;
+
+namespace Cleaner.Tests;
+
+public sealed class VolumeFileIndexServiceTests : IDisposable
+{
+    private readonly string _directory = Path.Combine(Path.GetTempPath(), "DiskPulse-file-index-" + Guid.NewGuid().ToString("N"));
+    private const string VolumeA = @"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+    private const string VolumeB = @"\\?\Volume{12345678-9abc-def0-1234-56789abcdef0}\";
+    private const string Mount = @"C:\";
+
+    private string Primary => Path.Combine(_directory, "volume-file-index.v1");
+    private string Pending => Primary + ".pending";
+    private VolumeFileIndexService Service => VolumeFileIndexService.FromDataDirectory(_directory);
+
+    public VolumeFileIndexServiceTests() => Directory.CreateDirectory(_directory);
+
+    private static VolumeInventoryEntry Entry(string id = VolumeA, string mount = Mount) =>
+        new(id, [mount], "Private volume label", "NTFS", VolumeInventoryKind.Fixed,
+            VolumeInventoryAvailability.Available, 1000, 500, 500, "/private/source");
+
+    private static VolumeInventorySnapshot Inventory(CancellationToken _) =>
+        new(DateTimeOffset.Now, [Entry()], true);
+
+    private static VolumeTraversalEntry FileRow(string path, long length) =>
+        new(path, VolumeTraversalEntryKind.File, length, 777, "private-file-id",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+
+    private static VolumeTraversalEntry DirectoryRow(string path) =>
+        new(path, VolumeTraversalEntryKind.Directory, null, null, null, null, DateTimeOffset.UtcNow);
+
+    private static VolumeTraversalSummary Summary(IReadOnlyCollection<VolumeTraversalEntry> entries,
+        VolumeTraversalEndReason reason = VolumeTraversalEndReason.Exhausted,
+        long unavailable = 0)
+    {
+        long files = entries.LongCount(entry => entry.Kind == VolumeTraversalEntryKind.File);
+        long directories = entries.Count - files + 1; // traversal counts root but never emits it
+        return new(reason, entries.Count, files, directories, entries.Sum(entry => entry.LogicalBytes ?? 0),
+            0, 0, unavailable, 0, false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+    }
+
+    private static Func<Func<VolumeTraversalEntry, CancellationToken, ValueTask>, CancellationToken, Task<VolumeTraversalSummary>>
+        Producer(VolumeTraversalEntry[] records, VolumeTraversalEndReason reason = VolumeTraversalEndReason.Exhausted,
+            long unavailable = 0) => async (consume, token) =>
+        {
+            foreach (var record in records) await consume(record, token);
+            return Summary(records, reason, unavailable);
+        };
+
+    private Task<VolumeFileIndexWriteResult> Save(VolumeTraversalEntry[] records, VolumeFileIndexLimits? limits = null) =>
+        Service.SaveAsync(Entry(), Mount, Inventory, Producer(records), limits);
+
+    private Task<VolumeFileIndexSearchResult> Search(string query = "", int maxResults = 100) =>
+        Service.SearchAsync(Entry(), Mount, Inventory, query, maxResults);
+
+    [Fact]
+    public async Task PersistsOnlyCanonicalRelativePathsAndLogicalMetadataAndReturnsBoundedMatches()
+    {
+        var entries = new[] { DirectoryRow("Folder"), FileRow(@"Folder\Item.txt", 12), FileRow("Folder/Second.txt", 30) };
+        var saved = await Save(entries);
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, saved.Status);
+        Assert.Equal(3L, saved.Snapshot!.Records);
+        Assert.False(File.Exists(Pending));
+
+        var result = await Search("folder", maxResults: 2);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, result.Status);
+        Assert.Equal(3L, result.TotalMatches);
+        Assert.True(result.MoreMatches);
+        Assert.Equal(2, result.Matches.Count);
+        Assert.Equal("Folder", result.Matches[0].RelativePath);
+        Assert.Null(result.Matches[0].LogicalBytes);
+        Assert.Equal("Folder/Item.txt", result.Matches[1].RelativePath);
+        Assert.Equal<long?>(12, result.Matches[1].LogicalBytes);
+        // No root, volume label, source, physical/file identity or timestamps from records.
+        string payload = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(Primary));
+        Assert.DoesNotContain("private-file-id", payload);
+        Assert.DoesNotContain("Private volume label", payload);
+        Assert.DoesNotContain("/private/source", payload);
+        Assert.DoesNotContain(VolumeA, payload);
+    }
+
+    [Fact]
+    public async Task StreamingProducerAndSearchKeepOnlyBoundedResultPage()
+    {
+        const int count = 10_000;
+        var written = await Service.SaveAsync(Entry(), Mount, Inventory, async (consume, token) =>
+        {
+            for (int i = 0; i < count; i++) await consume(FileRow($"test/{i}.bin", i), token);
+            return new VolumeTraversalSummary(VolumeTraversalEndReason.Exhausted, count, count, 1,
+                (long)count * (count - 1) / 2, 0, 0, 0, 0, false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        });
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, written.Status);
+        Assert.Equal((long)count, written.Snapshot!.Records);
+        var page = await Search(".bin", 5);
+        Assert.Equal((long)count, page.TotalMatches);
+        Assert.Equal(5, page.Matches.Count);
+        Assert.True(page.MoreMatches);
+    }
+
+    [Fact]
+    public async Task NormalBoundedTraversalCanPublishAnExplicitPartialSnapshot()
+    {
+        var result = await Service.SaveAsync(Entry(), Mount, Inventory,
+            Producer([FileRow("one.bin", 50)], VolumeTraversalEndReason.EntryLimit));
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, result.Status);
+        var read = await Search("one.bin");
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, read.Status);
+        Assert.False(read.Snapshot!.Complete);
+        Assert.Equal(VolumeTraversalEndReason.EntryLimit, read.Snapshot.EndReason);
+        Assert.Single(read.Matches);
+    }
+
+    [Fact]
+    public async Task UnavailableEntriesMakeEvenExhaustedTraversalPartial()
+    {
+        var result = await Service.SaveAsync(Entry(), Mount, Inventory,
+            Producer([FileRow("one.bin", 1)], unavailable: 1));
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, result.Status);
+        Assert.Equal(VolumeTraversalEndReason.Exhausted, result.Snapshot!.EndReason);
+        Assert.False(result.Snapshot.Complete);
+    }
+
+    [Fact]
+    public async Task CancellationPreservesPriorSnapshotAndNeverPublishesIntermediateEntries()
+    {
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save([FileRow("old", 3)])).Status);
+        byte[] before = File.ReadAllBytes(Primary);
+        using var cts = new CancellationTokenSource();
+        var interrupted = await Service.SaveAsync(Entry(), Mount, Inventory, async (consume, token) =>
+        {
+            var entry = FileRow("new", 99);
+            await consume(entry, token);
+            Assert.Equal(before, File.ReadAllBytes(Primary));
+            cts.Cancel();
+            return Summary([entry]);
+        }, cancellationToken: cts.Token);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, interrupted.Status);
+        Assert.Equal(before, File.ReadAllBytes(Primary));
+        Assert.False(File.Exists(Pending));
+        Assert.Equal("old", Assert.Single((await Search()).Matches).RelativePath);
+    }
+
+    [Fact]
+    public async Task IndexRecordByteAndPathLimitsFailWithoutReplacingPriorSnapshot()
+    {
+        await Save([FileRow("old", 1)]);
+        var before = File.ReadAllBytes(Primary);
+        Assert.Equal(VolumeFileIndexStatus.LimitReached, (await Save(
+            [FileRow("new1", 1), FileRow("new2", 2)], new(MaxRecords: 1))).Status);
+        Assert.Equal(VolumeFileIndexStatus.LimitReached, (await Save(
+            [FileRow(new string('a', 100), 0)], new(MaxBytes: 128))).Status);
+        Assert.Equal(VolumeFileIndexStatus.LimitReached, (await Save(
+            [FileRow("nested/item", 0)], new(MaxRelativePathBytes: 4))).Status);
+        Assert.Equal(before, File.ReadAllBytes(Primary));
+        Assert.False(File.Exists(Pending));
+    }
+
+    [Fact]
+    public async Task ReidentificationStricterThanDriveLetterAndRecheckedBeforePublishAndRead()
+    {
+        await Save([FileRow("old", 1)]);
+        var before = File.ReadAllBytes(Primary);
+        int reads = 0;
+        VolumeInventorySnapshot Replaced(CancellationToken _) =>
+            new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true);
+        var failed = await Service.SaveAsync(Entry(), Mount, Replaced, Producer([FileRow("new", 2)]));
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, failed.Status);
+        Assert.Equal(2, reads);
+        Assert.Equal(before, File.ReadAllBytes(Primary));
+
+        reads = 0;
+        var search = await Service.SearchAsync(Entry(), Mount, Replaced, "");
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, search.Status);
+        Assert.Empty(search.Matches);
+
+        var wrong = await Service.SearchAsync(Entry(VolumeB), Mount,
+            _ => new(DateTimeOffset.Now, [Entry(VolumeB)], true), "");
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, wrong.Status);
+        Assert.Empty(wrong.Matches);
+    }
+
+    [Fact]
+    public async Task UnknownOrAmbiguousIdentityDoesNotStartProducer()
+    {
+        bool called = false;
+        Task<VolumeTraversalSummary> Unexpected(Func<VolumeTraversalEntry, CancellationToken, ValueTask> _, CancellationToken __)
+        { called = true; throw new InvalidOperationException(); }
+        var unresolved = await Service.SaveAsync(Entry("42"), Mount, Inventory, Unexpected);
+        Assert.Equal(VolumeFileIndexStatus.IdentityUnavailable, unresolved.Status);
+        var stale = await Service.SaveAsync(Entry(), Mount,
+            _ => new(DateTimeOffset.Now.AddMinutes(-5), [Entry()], true), Unexpected);
+        Assert.Equal(VolumeFileIndexStatus.IdentityUnavailable, stale.Status);
+        var ambiguous = await Service.SaveAsync(Entry(), Mount,
+            _ => new(DateTimeOffset.Now, [Entry(), Entry(VolumeB)], true), Unexpected);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, ambiguous.Status);
+        Assert.False(called);
+        Assert.False(File.Exists(Primary));
+    }
+
+    [Fact]
+    public async Task UnsafePathAndUncertainBoundaryDoNotPublishAndNeverTouchOldSnapshot()
+    {
+        await Save([FileRow("old", 1)]);
+        var before = File.ReadAllBytes(Primary);
+        Assert.Equal(VolumeFileIndexStatus.Unavailable, (await Save([FileRow(@"..\outside", 9)])).Status);
+        var boundary = await Service.SaveAsync(Entry(), Mount, Inventory,
+            Producer([FileRow("partial", 1)], VolumeTraversalEndReason.BoundaryUnavailable));
+        Assert.Equal(VolumeFileIndexStatus.Unavailable, boundary.Status);
+        Assert.Equal(before, File.ReadAllBytes(Primary));
+    }
+
+    [Fact]
+    public async Task StalePendingIsNotPublishedOrDeletedAndConcurrentWriterIsBlocked()
+    {
+        await Save([FileRow("old", 1)]);
+        var old = File.ReadAllBytes(Primary);
+        byte[] orphan = [1, 2, 3];
+        File.WriteAllBytes(Pending, orphan);
+        Assert.Equal(VolumeFileIndexStatus.RecoveryRequired, (await Save([FileRow("new", 2)])).Status);
+        Assert.Equal(orphan, File.ReadAllBytes(Pending));
+        Assert.Equal(old, File.ReadAllBytes(Primary));
+        Assert.Equal("old", Assert.Single((await Search()).Matches).RelativePath);
+        File.Delete(Pending);
+
+        using var lease = new FileStream(Primary + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Assert.Equal(VolumeFileIndexStatus.Busy, (await Save([FileRow("new", 2)])).Status);
+        Assert.Equal(VolumeFileIndexStatus.Busy, (await Search()).Status);
+    }
+
+    [Fact]
+    public async Task CorruptOrOversizedRecordLengthNeverLeaksPartiallyReadMatches()
+    {
+        await Save([FileRow("one", 1), FileRow("two", 2)]);
+        byte[] bytes = File.ReadAllBytes(Primary);
+        File.WriteAllBytes(Primary, bytes[..^1]); // truncated integrity trailer
+        var truncated = await Search();
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, truncated.Status);
+        Assert.Empty(truncated.Matches);
+
+        bytes[41] = 0xFF; bytes[42] = 0xFF; bytes[43] = 0xFF; bytes[44] = 0x7F;
+        File.WriteAllBytes(Primary, bytes); // 2 GiB purported first path length
+        var invalid = await Search();
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, invalid.Status);
+        Assert.Empty(invalid.Matches);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(@"C:\absolute")]
+    [InlineData(@"\absolute")]
+    [InlineData("../outside")]
+    [InlineData("a/../outside")]
+    [InlineData("a//b")]
+    [InlineData("a/./b")]
+    [InlineData("a/b:stream")]
+    [InlineData("a/b.")]
+    [InlineData("a/b ")]
+    [InlineData("a/NUL.txt")]
+    [InlineData("a/COM1")]
+    [InlineData("a/CONOUT$")]
+    [InlineData("a/\nsecret")]
+    public void UnsafeRelativePathsAreRejected(string path) =>
+        Assert.False(VolumeFileIndexService.TryNormalizeRelativePath(path, out _));
+
+    [Fact]
+    public void RelativePathsNormalizeSeparatorsWithoutResolvingAgainstDisk()
+    {
+        Assert.True(VolumeFileIndexService.TryNormalizeRelativePath(@"Folder\файл.txt", out var path));
+        Assert.Equal("Folder/файл.txt", path);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);
+    }
+}

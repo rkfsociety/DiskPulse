@@ -72,6 +72,22 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Empty(VolumeAnalysisView.FilterTopFiles(items, "data", "missing", 0));
     }
 
+    [Fact]
+    public void FilterTopFiles_CategoryCombinesWithFolderAndSearch()
+    {
+        VolumeAnalysisFile[] items =
+        [
+            new(Path.Combine("project", "main.cs"), 20, VolumeFileClass.SourceCode),
+            new(Path.Combine("project", "readme.md"), 10, VolumeFileClass.Documents),
+            new(Path.Combine("other", "main.cs"), 100, VolumeFileClass.SourceCode),
+            new(Path.Combine("project", "other.cs"), 50, VolumeFileClass.SourceCode)
+        ];
+        Assert.Equal(Path.Combine("project", "main.cs"), Assert.Single(
+            VolumeAnalysisView.FilterTopFiles(items, "project", "main", 0, VolumeFileClass.SourceCode)).RelativePath);
+        Assert.Equal(2, VolumeAnalysisView.FilterTopFiles(items, "project", ".cs", 0, VolumeFileClass.SourceCode).Count);
+        Assert.Empty(VolumeAnalysisView.FilterTopFiles(items, "project", ".cs", 0, VolumeFileClass.CadModel));
+    }
+
     private static string Source()
     {
         DirectoryInfo? directory = new(AppContext.BaseDirectory);

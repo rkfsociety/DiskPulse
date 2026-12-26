@@ -57,6 +57,72 @@ public sealed class VolumeAnalysisServiceTests
         Assert.Equal(2, result.LargestFiles.Count(f => f.LogicalBytesByName == 12));
     }
 
+    [Theory]
+    [InlineData("Program Files/Steam/steamapps/common/game/save.dat", VolumeFileClass.GameLocation)]
+    [InlineData("SteamLibrary/steamapps/workshop/content/mod.zip", VolumeFileClass.GameLocation)]
+    [InlineData("Windows/steamapps/common/file.bin", VolumeFileClass.SystemLocation)]
+    [InlineData("Program Files/project/.git/objects/file.bin", VolumeFileClass.DevelopmentLocation)]
+    [InlineData("project/node_modules/.cache/a.png", VolumeFileClass.DevelopmentLocation)]
+    [InlineData("home/.cache/image.png", VolumeFileClass.CacheLocation)]
+    [InlineData("home/.npm/_cacache/index", VolumeFileClass.CacheLocation)]
+    [InlineData("home/steamapps-backup/common/file.bin", VolumeFileClass.Other)]
+    [InlineData("home/.cache-notes/file.pdf", VolumeFileClass.Documents)]
+    [InlineData("design/part.STEP", VolumeFileClass.CadModel)]
+    [InlineData("project/Program.cs", VolumeFileClass.SourceCode)]
+    [InlineData("machine/os.vhdx", VolumeFileClass.VirtualDisk)]
+    [InlineData("data/item.sqlite3", VolumeFileClass.Database)]
+    [InlineData("downloads/app.apk", VolumeFileClass.Installer)]
+    [InlineData("backup/items.bak", VolumeFileClass.BackupType)]
+    [InlineData("picture.jpeg", VolumeFileClass.Images)]
+    [InlineData("file.iso", VolumeFileClass.Archives)]
+    public void Analysis_AdditionalGroupsUseExplicitNamesAndExtensions(string relative, VolumeFileClass expected)
+    {
+        Assert.Equal(expected, VolumeAnalysisAccumulator.Classify(relative.Replace('/', Path.DirectorySeparatorChar)));
+    }
+
+    [Fact]
+    public void Analysis_DoesNotMistakeLiteralLinuxBackslashForDirectorySeparator()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Assert.Equal(VolumeFileClass.Other, VolumeAnalysisAccumulator.Classify(@"steamapps\common\file.bin"));
+    }
+
+    [Theory]
+    [InlineData(0, VolumeFileAge.Under30Days)]
+    [InlineData(29, VolumeFileAge.Under30Days)]
+    [InlineData(30, VolumeFileAge.From30To89Days)]
+    [InlineData(90, VolumeFileAge.From90To179Days)]
+    [InlineData(180, VolumeFileAge.AtLeast180Days)]
+    [InlineData(-1, VolumeFileAge.Unknown)]
+    public void Analysis_AgeBoundariesUseObservationTime(int days, VolumeFileAge expected)
+    {
+        var now = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+        Assert.Equal(expected, VolumeAnalysisAccumulator.ClassifyAge(now.AddDays(-days), now));
+        Assert.Equal(VolumeFileAge.Unknown, VolumeAnalysisAccumulator.ClassifyAge(null, now));
+        Assert.Equal(VolumeFileAge.Unknown, VolumeAnalysisAccumulator.ClassifyAge(
+            new DateTimeOffset(1601, 1, 1, 0, 0, 0, TimeSpan.Zero), now));
+    }
+
+    [Fact]
+    public void Analysis_AgeGroupingDoesNotAddToCategoryBytesOrInventUnknownSize()
+    {
+        var now = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+        var a = new VolumeAnalysisAccumulator();
+        a.Observe(File("recent.txt", 5) with { LastWriteUtc = now.AddDays(-2), ObservedAtUtc = now });
+        a.Observe(File("old.txt", 12) with { LastWriteUtc = now.AddDays(-180), ObservedAtUtc = now });
+        a.Observe(File("unknown.txt", null) with { LastWriteUtc = now.AddDays(-180), ObservedAtUtc = now });
+        a.Observe(File("future.txt", 10) with { LastWriteUtc = now.AddDays(1), ObservedAtUtc = now });
+        var result = a.Finish(Summary(4, 27));
+        Assert.Equal(4L, result.Ages.Sum(age => age.ObservedFiles));
+        Assert.Equal(27L, result.Ages.Sum(age => age.LogicalBytesByName));
+        Assert.Equal(27L, result.Categories.Sum(category => category.LogicalBytesByName));
+        var old = Assert.Single(result.Ages.Where(age => age.Age == VolumeFileAge.AtLeast180Days));
+        Assert.Equal(2L, old.ObservedFiles);
+        Assert.Equal(1L, old.KnownLogicalFiles);
+        Assert.Equal(12L, old.LogicalBytesByName);
+        Assert.Equal(10L, result.Ages.Single(age => age.Age == VolumeFileAge.Unknown).LogicalBytesByName);
+    }
+
     [Fact]
     public void Analysis_TopFilesAndDirectChildrenAreBoundedAndTiesDeterministic()
     {

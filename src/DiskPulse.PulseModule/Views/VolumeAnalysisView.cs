@@ -326,6 +326,18 @@ public sealed class VolumeAnalysisView : UserControl
             overview.Children.Add(Note(L("Счётчик размера переполнен; значение является нижней границей.", "Size counter overflowed; the value is a lower bound.")));
         _results.Children.Add(Card(overview));
 
+        // Единый фильтр по категории для диаграммы и ограниченного списка.
+        // Категории без известной длины остаются видимы, но не попадают в топ.
+        var categoryChoices = new VolumeFileClass?[] { null }.Concat(
+            result.Categories.Where(c => c.ObservedFiles > 0).OrderByDescending(c => c.LogicalBytesByName)
+                .Select(c => (VolumeFileClass?)c.Class)).ToArray();
+        var categoryFilter = new ComboBox
+        {
+            ItemsSource = categoryChoices.Select(c => c.HasValue ? CategoryName(c.Value) : L("Все категории", "All categories")).ToArray(),
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        Avalonia.Automation.AutomationProperties.SetName(categoryFilter, L("Категория файлов", "File category"));
+        var categoryButtons = new Dictionary<VolumeFileClass, Button>();
         var chart = new StackPanel { Spacing = 7 };
         chart.Children.Add(Heading(L("Категории", "Categories"), 15));
         chart.Children.Add(Note(L("Доли наблюдаемых логических размеров, не заполнение диска. Категории определены по именам, не по содержимому.",
@@ -342,11 +354,36 @@ public sealed class VolumeAnalysisView : UserControl
             row.Children.Add(Note(comparable ? $"{size} · {percent:0.#}%" : size));
             if (comparable)
                 row.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = percent, Height = 5, IsIndeterminate = false });
-            chart.Children.Add(row);
+            var button = new Button
+            {
+                Content = row, HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(5)
+            };
+            button.Classes.Add("secondary-btn");
+            button.Classes.Add("embedded-nav-btn");
+            categoryButtons[category.Class] = button;
+            int index = Array.IndexOf(categoryChoices, (VolumeFileClass?)category.Class);
+            button.Click += (_, _) => categoryFilter.SelectedIndex = categoryFilter.SelectedIndex == index ? 0 : index;
+            chart.Children.Add(button);
         }
         if (!result.Categories.Any(c => c.ObservedFiles > 0))
             chart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
         _results.Children.Add(Card(chart));
+
+        var ageChart = new StackPanel { Spacing = 5 };
+        ageChart.Children.Add(Heading(L("Давность последней записи", "Last modification age"), 15));
+        ageChart.Children.Add(Note(L(
+            "Независимая группировка тех же файлов. Дата записи не показывает, когда файл использовали; это не рекомендация удалить.",
+            "A separate grouping of the same files. Last modification is not last use and is not deletion advice.")));
+        foreach (var age in result.Ages.Where(a => a.ObservedFiles > 0))
+        {
+            string bytes = age.KnownLogicalFiles > 0 ? Capacity(age.LogicalBytesByName, age.LogicalSizeOverflow) : "—";
+            ageChart.Children.Add(PathRow(AgeName(age.Age),
+                $"{age.ObservedFiles:N0} · {bytes}"));
+        }
+        if (!result.Ages.Any(a => a.ObservedFiles > 0))
+            ageChart.Children.Add(Note(L("Нет наблюдавшихся файлов.", "No observed files.")));
+        _results.Children.Add(Card(ageChart));
 
         var treemap = new FolderTreemapView(result);
         _results.Children.Add(Card(treemap));
@@ -376,6 +413,7 @@ public sealed class VolumeAnalysisView : UserControl
         files.Children.Add(fileTitle);
         files.Children.Add(filterNote);
         files.Children.Add(search);
+        files.Children.Add(categoryFilter);
         files.Children.Add(sort);
         files.Children.Add(selectionSummary);
         files.Children.Add(fileItems);
@@ -383,11 +421,14 @@ public sealed class VolumeAnalysisView : UserControl
         void RefreshFiles()
         {
             fileItems.Children.Clear();
-            var matches = FilterTopFiles(result.LargestFiles, selectedFolder, search.Text, sort.SelectedIndex);
+            VolumeFileClass? selectedClass = categoryFilter.SelectedIndex >= 0 &&
+                categoryFilter.SelectedIndex < categoryChoices.Length ? categoryChoices[categoryFilter.SelectedIndex] : null;
+            foreach (var (group, button) in categoryButtons) button.Classes.Set("active", group == selectedClass);
+            var matches = FilterTopFiles(result.LargestFiles, selectedFolder, search.Text, sort.SelectedIndex, selectedClass);
             selectionSummary.Text = L($"Показано {matches.Count:N0} из {result.LargestFiles.Count:N0} наблюдавшихся файлов топа.",
                 $"Showing {matches.Count:N0} of {result.LargestFiles.Count:N0} files retained in the top list.");
             foreach (var item in matches)
-                fileItems.Children.Add(PathRow(item.RelativePath, Capacity(item.LogicalBytesByName)));
+                fileItems.Children.Add(PathRow(item.RelativePath, $"{Capacity(item.LogicalBytesByName)} · {CategoryName(item.Class)}"));
             if (matches.Count == 0)
                 fileItems.Children.Add(Note(L("Ничего не найдено в сохранённом топ-100.", "No matches in the retained top 100.")));
         }
@@ -412,6 +453,7 @@ public sealed class VolumeAnalysisView : UserControl
         }
         search.TextChanged += (_, _) => RefreshFiles();
         sort.SelectionChanged += (_, _) => RefreshFiles();
+        categoryFilter.SelectionChanged += (_, _) => RefreshFiles();
 
         foreach (var item in result.LargestDirectChildFolders)
         {
@@ -448,10 +490,11 @@ public sealed class VolumeAnalysisView : UserControl
 
     /// <summary>Filter and sort the observed bounded list, never a full-disk search.</summary>
     public static IReadOnlyList<VolumeAnalysisFile> FilterTopFiles(IEnumerable<VolumeAnalysisFile> files,
-        string? selectedFolder, string? query, int sortIndex)
+        string? selectedFolder, string? query, int sortIndex, VolumeFileClass? selectedClass = null)
     {
         string q = query?.Trim() ?? "";
         var filtered = files.Where(item => (selectedFolder is null || IsFileInTopFolder(item.RelativePath, selectedFolder))
+            && (selectedClass is null || item.Class == selectedClass)
             && (q.Length == 0 || item.RelativePath.Contains(q, StringComparison.OrdinalIgnoreCase)));
         return (sortIndex switch
         {
@@ -537,6 +580,15 @@ public sealed class VolumeAnalysisView : UserControl
         _ => L("Причина завершения неизвестна.", "End reason unknown.")
     };
 
+    private static string AgeName(VolumeFileAge age) => age switch
+    {
+        VolumeFileAge.Under30Days => L("Меньше 30 дней", "Less than 30 days"),
+        VolumeFileAge.From30To89Days => L("30–89 дней", "30–89 days"),
+        VolumeFileAge.From90To179Days => L("90–179 дней", "90–179 days"),
+        VolumeFileAge.AtLeast180Days => L("180 дней и больше", "180 days or older"),
+        _ => L("Дата записи неизвестна", "Modification time unknown")
+    };
+
     private static string CategoryName(VolumeFileClass category) => category switch
     {
         VolumeFileClass.SystemLocation => L("Системные пути по имени", "System paths by name"),
@@ -548,6 +600,14 @@ public sealed class VolumeAnalysisView : UserControl
         VolumeFileClass.Audio => L("Аудио", "Audio"),
         VolumeFileClass.Archives => L("Архивы", "Archives"),
         VolumeFileClass.TemporaryOrLogType => L("Временные / журналы по расширению", "Temporary / log extensions"),
+        VolumeFileClass.GameLocation => L("Игровые каталоги по пути", "Game paths by name"),
+        VolumeFileClass.CacheLocation => L("Кэши по имени каталога", "Cache paths by name"),
+        VolumeFileClass.SourceCode => L("Исходный код и проекты", "Source code and projects"),
+        VolumeFileClass.CadModel => L("CAD и 3D-модели", "CAD and 3D models"),
+        VolumeFileClass.VirtualDisk => L("Виртуальные диски", "Virtual disks"),
+        VolumeFileClass.Database => L("Файлы баз данных", "Database files"),
+        VolumeFileClass.Installer => L("Установочные пакеты", "Installer packages"),
+        VolumeFileClass.BackupType => L("Резервные копии по расширению", "Backup extensions"),
         VolumeFileClass.Other => L("Прочее", "Other"),
         _ => L("Неизвестно", "Unknown")
     };
