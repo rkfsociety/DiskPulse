@@ -36,6 +36,8 @@ public sealed record VolumeFileIndexDescriptor(
 {
     /// <summary>Null for a legacy v1 snapshot; otherwise observed excluded directory-boundary entries.</summary>
     public long? SkippedExcludedDirectories { get; init; }
+    /// <summary>Проверенный SHA-256 снимка для сверки страниц, не доказательство подлинности.</summary>
+    public string? SnapshotChecksum { get; init; }
 }
 
 public sealed record VolumeFileIndexWriteResult(VolumeFileIndexStatus Status, VolumeFileIndexDescriptor? Snapshot = null);
@@ -321,9 +323,10 @@ public sealed partial class VolumeFileIndexService
             WriteMarker(_stream, _hash, summary.HasCompleteCoverage ? (byte)1 : (byte)0);
             WriteInt64(_stream, _hash, summary.SkippedExcludedDirectories);
             WriteInt64(_stream, _hash, savedAt.ToUnixTimeMilliseconds());
-            _stream.Write(_hash.GetHashAndReset());
+            byte[] checksum = _hash.GetHashAndReset();
+            _stream.Write(checksum);
             return new(_key, Count, summary.EndReason, summary.HasCompleteCoverage, savedAt)
-                { SkippedExcludedDirectories = summary.SkippedExcludedDirectories };
+                { SkippedExcludedDirectories = summary.SkippedExcludedDirectories, SnapshotChecksum = Convert.ToHexString(checksum) };
         }
 
         public void Dispose() => _hash.Dispose();
@@ -394,7 +397,8 @@ public sealed partial class VolumeFileIndexService
             throw new InvalidDataException("Index checksum mismatch.");
         token.ThrowIfCancellationRequested();
         var descriptor = new VolumeFileIndexDescriptor(expectedKey, records, reason, complete == 1,
-            DateTimeOffset.FromUnixTimeMilliseconds(timestamp)) { SkippedExcludedDirectories = excluded };
+            DateTimeOffset.FromUnixTimeMilliseconds(timestamp))
+            { SkippedExcludedDirectories = excluded, SnapshotChecksum = Convert.ToHexString(expectedHash) };
         return new(descriptor.Complete ? VolumeFileIndexStatus.AvailableComplete : VolumeFileIndexStatus.AvailablePartial,
             descriptor, matches, totalMatches) { Offset = offset };
     }

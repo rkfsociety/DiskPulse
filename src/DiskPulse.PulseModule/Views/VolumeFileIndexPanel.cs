@@ -21,9 +21,11 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> _save;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _search;
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> _sizeCandidates;
+    private readonly Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _sameSizePage;
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
-    private readonly Button _browseRoot = new(), _up = new();
+    private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new();
     private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
     private readonly TextBlock _status = Note(""), _range = Note(""), _folderText = Note("");
@@ -38,6 +40,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private string _lastQuery = "";
     private string _folder = "";
     private bool _browseMode;
+    private long? _sameSize;
     private int _offset;
     private long _total;
     private bool _canOperate, _attached, _disposed;
@@ -52,12 +55,16 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<VolumeInventoryEntry, string, VolumeFileIndexLimits, CancellationToken, Task<VolumeFileIndexWriteResult>> save,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> search,
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
+        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> sizeCandidates,
+        Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
         Func<CancellationToken, Task<string>> clear)
     {
         _dialogs = dialogs;
         _save = save;
         _search = search;
         _browse = browse;
+        _sizeCandidates = sizeCandidates;
+        _sameSizePage = sameSizePage;
         _clear = clear;
         _preset.ItemsSource = new[]
         {
@@ -69,6 +76,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _build.Content = L("Создать / обновить снимок", "Create / refresh snapshot");
         _find.Content = L("Найти в снимке", "Search snapshot");
         _browseRoot.Content = L("Папки снимка", "Browse snapshot");
+        _candidateGroups.Content = L("Похожие размеры", "Same-size candidates");
         _up.Content = L("↑ Уровень выше", "↑ Parent folder");
         _clearIndex.Content = L("Удалить сохранённый снимок", "Clear saved snapshot");
         _cancel.Content = L("Отменить", "Cancel");
@@ -76,7 +84,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _next.Content = L("Далее", "Next");
         _query.Watermark = L("Имя файла или часть пути", "File name or part of path");
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -88,6 +96,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         var queryActions = new WrapPanel { Orientation = Orientation.Horizontal };
         queryActions.Children.Add(_find);
         queryActions.Children.Add(_browseRoot);
+        queryActions.Children.Add(_candidateGroups);
         queryBar.Children.Add(queryActions);
         _folderNavigation.Children.Add(_folderText);
         _folderNavigation.Children.Add(_up);
@@ -129,6 +138,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
         _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", expected: null);
         _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
+        _candidateGroups.Click += (_, _) => _ = ShowSizeCandidatesAsync();
         _up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor);
         _previous.Click += (_, _) => _ = MovePageAsync(Math.Max(0, _offset - PageSize));
         _next.Click += (_, _) => _ = MovePageAsync(_offset + PageSize);
@@ -181,12 +191,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _build.IsEnabled = CanSelect && VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not null;
         _find.IsEnabled = CanSelect;
         _browseRoot.IsEnabled = CanSelect;
+        _candidateGroups.IsEnabled = CanSelect;
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
         _query.IsEnabled = CanSelect;
         _clearIndex.IsEnabled = Ready;
         _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
         _progress.IsVisible = IsBusy && _attached && !_disposed;
-        bool sameQuery = _descriptor is not null && (_browseMode || string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal));
+        bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal));
         _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
         _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
     }
@@ -220,6 +231,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     {
         _descriptor = null;
         _browseMode = false;
+        _sameSize = null;
         _folder = "";
         _folderNavigation.IsVisible = false;
         _folderText.Text = "";
@@ -287,9 +299,87 @@ internal sealed class VolumeFileIndexPanel : UserControl
         finally { End(cts); }
     }
 
-    private Task MovePageAsync(int offset) => _browseMode
-        ? BrowseAsync(offset, _folder, _descriptor)
-        : SearchAsync(offset, _lastQuery, _descriptor);
+    private Task MovePageAsync(int offset) => _sameSize is long length && _descriptor is { } snapshot
+        ? ReadSameSizeAsync(offset, length, snapshot)
+        : _browseMode
+            ? BrowseAsync(offset, _folder, _descriptor)
+            : SearchAsync(offset, _lastQuery, _descriptor);
+
+    private async Task ShowSizeCandidatesAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и группировка размеров…", "Validating snapshot and grouping sizes…");
+            var result = await _sizeCandidates(volume, mount, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot) return;
+            _status.Text += " · " + Describe(snapshot);
+            _range.Text = L(
+                $"Кандидаты: только одинаковая ненулевая длина. Содержимое не сравнивалось. Показано {result.Groups.Count:N0} из {result.CandidateGroupsInTrackedSizes:N0} групп в {result.TrackedDistinctSizes:N0} рассмотренных размерах.",
+                $"Candidates: equal nonzero length only. Contents were not compared. Showing {result.Groups.Count:N0} of {result.CandidateGroupsInTrackedSizes:N0} groups among {result.TrackedDistinctSizes:N0} considered sizes.");
+            if (result.DistinctSizeLimitReached)
+                _range.Text += "\n" + L(
+                    "Рассмотрены только 4096 наибольших различных размеров. Остальные группы неизвестны.",
+                    "Only the 4,096 largest distinct sizes were considered. Other groups are unknown.");
+            if (!snapshot.Complete)
+                _range.Text += "\n" + L("Неполный снимок: отсутствие группы ничего не доказывает.", "Partial snapshot: an absent group proves nothing.");
+            foreach (var group in result.Groups)
+            {
+                var open = new Button
+                {
+                    Content = Note(L($"{group.LogicalBytes:N0} Б · {group.RecordCount:N0} записей путей одинакового размера",
+                        $"{group.LogicalBytes:N0} B · {group.RecordCount:N0} same-size path records")),
+                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(6)
+                };
+                open.Classes.Add("secondary-btn");
+                open.Click += (_, _) => _ = ReadSameSizeAsync(0, group.LogicalBytes, snapshot);
+                _rows.Children.Add(open);
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task ReadSameSizeAsync(int offset, long length, VolumeFileIndexDescriptor expected)
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и записей размера…", "Validating snapshot and same-size records…");
+            var result = await _sameSizePage(volume, mount, length, offset, PageSize, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot || result.Offset != offset) return;
+            // Точное совпадение проверенного checksum входит в дескриптор снимка.
+            if (expected != snapshot)
+            {
+                _status.Text = L("Снимок изменился. Откройте группы заново.", "The snapshot changed. Open the candidate groups again.");
+                return;
+            }
+            _descriptor = snapshot;
+            _sameSize = length;
+            _offset = offset;
+            _total = result.TotalMatches;
+            _status.Text += " · " + Describe(snapshot);
+            long start = result.Matches.Count == 0 ? 0 : (long)offset + 1;
+            long end = result.Matches.Count == 0 ? 0 : (long)offset + result.Matches.Count;
+            _range.Text = L(
+                $"Размер {length:N0} Б · записи {start:N0}–{end:N0} из {_total:N0}. Это не подтверждённые дубликаты.",
+                $"Size {length:N0} B · records {start:N0}–{end:N0} of {_total:N0}. These are not confirmed duplicates.");
+            foreach (var item in result.Matches) AddIndexRow(item, snapshot);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
 
     // Канонический путь снимка использует "/". Не преобразуем его в путь ОС
     // и никогда не открываем такой файл или папку на реальном накопителе.

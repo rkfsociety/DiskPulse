@@ -154,6 +154,13 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("by path, not physical allocation", panel);
         Assert.Contains("partial data", panel);
         Assert.Contains("BrowseVolumeAsync(volume, mount, folder", source);
+        Assert.Contains("FindVolumeSizeCandidatesAsync(volume, mount", source);
+        Assert.Contains("ReadVolumeSameSizeAsync(volume, mount, length", source);
+        Assert.Contains("_candidateGroups.Click += (_, _) => _ = ShowSizeCandidatesAsync()", panel);
+        Assert.Contains("ReadSameSizeAsync(0, group.LogicalBytes, snapshot)", panel);
+        Assert.Contains("expected != snapshot", panel);
+        Assert.Contains("not confirmed duplicates", panel);
+        Assert.Contains("Other groups are unknown", panel);
         Assert.DoesNotContain("Path.GetFullPath", panel);
         Assert.DoesNotContain("File.Open", panel);
         Assert.Contains("DetachedFromVisualTree", panel);

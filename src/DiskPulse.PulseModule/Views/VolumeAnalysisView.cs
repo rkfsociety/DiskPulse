@@ -116,6 +116,22 @@ public sealed class VolumeAnalysisView : UserControl
                     var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
                     return await index.BrowseVolumeAsync(volume, mount, folder, maxResults: pageSize, offset: offset, cancellationToken: ct);
                 }, ct),
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return VolumeFileIndexSizeCandidateResult.Unavailable(folderState.Value);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.FindVolumeSizeCandidatesAsync(volume, mount, cancellationToken: ct);
+                }, ct),
+                (volume, mount, length, offset, pageSize, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return new VolumeFileIndexSearchResult(folderState.Value, null, [], 0);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.ReadVolumeSameSizeAsync(volume, mount, length, maxResults: pageSize, offset: offset, cancellationToken: ct);
+                }, ct),
                 ct => Task.Run(async () =>
                 {
                     var folderState = ExistingIndexDirectory(indexDirectory);

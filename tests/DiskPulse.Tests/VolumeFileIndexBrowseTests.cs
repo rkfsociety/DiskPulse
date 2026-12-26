@@ -296,6 +296,113 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Throws<ArgumentOutOfRangeException>(() => { _ = Browse("", 1, -1); });
     }
 
+    [Fact]
+    public async Task SizeCandidates_CountEqualNonzeroLengthsAndPageExactRecords()
+    {
+        var saved = await Save([Dir("Folder"), FileRow("Folder/a", 50), FileRow("Folder/b", 50),
+            FileRow("Folder/c", 50), FileRow("Folder/other", 60), FileRow("zero-a", 0), FileRow("zero-b", 0),
+            FileRow("small-a", 1), FileRow("small-b", 1)]);
+        var groups = await Service.FindSizeCandidatesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, groups.Status);
+        Assert.Equal(saved.Snapshot, groups.Snapshot);
+        var checkedSnapshot = Assert.IsType<VolumeFileIndexDescriptor>(groups.Snapshot);
+        Assert.NotNull(checkedSnapshot.SnapshotChecksum);
+        Assert.Equal(64, checkedSnapshot.SnapshotChecksum!.Length);
+        Assert.Equal(3, groups.TrackedDistinctSizes);
+        Assert.Equal(2, groups.CandidateGroupsInTrackedSizes);
+        Assert.False(groups.DistinctSizeLimitReached);
+        Assert.Equal(new[] { new VolumeFileIndexSizeCandidate(50, 3), new VolumeFileIndexSizeCandidate(1, 2) }, groups.Groups);
+        var page = await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 50, 2, 0);
+        Assert.Equal(groups.Snapshot, page.Snapshot);
+        Assert.Equal(3L, page.TotalMatches);
+        Assert.True(page.MoreMatches);
+        Assert.Equal(new[] { "Folder/a", "Folder/b" }, page.Matches.Select(x => x.RelativePath));
+        var last = await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 50, 2, 2);
+        Assert.Equal(groups.Snapshot, last.Snapshot);
+        Assert.Equal("Folder/c", Assert.Single(last.Matches).RelativePath);
+        Assert.Equal(2L, last.Offset);
+        Assert.False(last.MoreMatches);
+        Assert.Empty((await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 100)).Matches);
+        Assert.Throws<ArgumentOutOfRangeException>(() => { _ = Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 0); });
+        Assert.Throws<ArgumentOutOfRangeException>(() => { _ = Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 50, 501); });
+    }
+
+    [Fact]
+    public async Task SizeCandidates_RetainsExactLargestDistinctSizesAndReportsCoverageLimit()
+    {
+        int cap = VolumeFileIndexService.SizeCandidateDistinctLimit;
+        var rows = Enumerable.Range(1, cap).Select(i => FileRow($"size-{i}", i)).ToList();
+        rows.AddRange([FileRow("three-early", 3), FileRow("largest", cap + 1L), FileRow("larger", cap + 2L),
+            FileRow("small-evicted", 1), FileRow("third-late", 3), FileRow("largest-repeat", cap + 1L)]);
+        await Save(rows.ToArray());
+        var groups = await Service.FindSizeCandidatesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, groups.Status);
+        Assert.True(groups.DistinctSizeLimitReached);
+        Assert.Equal(cap, groups.TrackedDistinctSizes);
+        Assert.Equal(2, groups.CandidateGroupsInTrackedSizes);
+        Assert.Equal(new[] { new VolumeFileIndexSizeCandidate(cap + 1L, 2), new VolumeFileIndexSizeCandidate(3, 3) }, groups.Groups);
+    }
+
+    [Fact]
+    public async Task SizeCandidates_ReportsGroupDisplayLimitAndPartialWithoutByteSummation()
+    {
+        int count = VolumeFileIndexService.SizeCandidateGroupLimit + 5;
+        var rows = Enumerable.Range(1, count).SelectMany(i =>
+            new[] { FileRow($"left-{i}", i), FileRow($"right-{i}", i) }).ToList();
+        rows.Add(FileRow("huge-1", long.MaxValue));
+        rows.Add(FileRow("huge-2", long.MaxValue));
+        await Save(rows.ToArray(), VolumeTraversalEndReason.EntryLimit);
+        var groups = await Service.FindSizeCandidatesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, groups.Status);
+        Assert.Equal(count + 1, groups.CandidateGroupsInTrackedSizes);
+        Assert.Equal(VolumeFileIndexService.SizeCandidateGroupLimit, groups.Groups.Count);
+        Assert.Equal(new VolumeFileIndexSizeCandidate(long.MaxValue, 2), groups.Groups[0]);
+        Assert.False(groups.DistinctSizeLimitReached);
+    }
+
+    [Fact]
+    public async Task SizeCandidates_ReplacementCancellationAndCorruptionDoNotReuseOldGroups()
+    {
+        await Save([FileRow("a", 9), FileRow("b", 9)]);
+        var first = await Service.FindSizeCandidatesAsync(Entry(), Mount, Inventory);
+        int reads = 0;
+        var mismatch = await Service.FindSizeCandidatesAsync(Entry(), Mount,
+            _ => new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true));
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, mismatch.Status);
+        Assert.Empty(mismatch.Groups);
+        Assert.Null(mismatch.Snapshot);
+        using var cts = new CancellationTokenSource();
+        reads = 0;
+        var cancelled = await Service.FindSizeCandidatesAsync(Entry(), Mount, _ =>
+        {
+            if (++reads == 2) cts.Cancel();
+            return Inventory(CancellationToken.None);
+        }, cts.Token);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Empty(cancelled.Groups);
+        Assert.Equal(0, cancelled.TrackedDistinctSizes);
+
+        await Save([FileRow("c", 9), FileRow("d", 9)]);
+        var replacement = await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 9);
+        // Даже при совпадении остальных свойств дескриптора изменённое
+        // содержимое пути меняет проверенный checksum, а сравнение не проходит.
+        var firstSnapshot = Assert.IsType<VolumeFileIndexDescriptor>(first.Snapshot);
+        var replacementSnapshot = Assert.IsType<VolumeFileIndexDescriptor>(replacement.Snapshot);
+        Assert.NotEqual(firstSnapshot.SnapshotChecksum, replacementSnapshot.SnapshotChecksum);
+        Assert.NotEqual(firstSnapshot, replacementSnapshot with { SavedAtUtc = firstSnapshot.SavedAtUtc });
+
+        var bytes = File.ReadAllBytes(Primary);
+        bytes[^1] ^= 0x80;
+        File.WriteAllBytes(Primary, bytes);
+        var corrupt = await Service.FindSizeCandidatesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, corrupt.Status);
+        Assert.Empty(corrupt.Groups);
+        Assert.Null(corrupt.Snapshot);
+        var page = await Service.ReadSameSizePageAsync(Entry(), Mount, Inventory, 9);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, page.Status);
+        Assert.Empty(page.Matches);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);
