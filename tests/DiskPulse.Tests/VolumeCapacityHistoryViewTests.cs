@@ -92,6 +92,19 @@ public sealed class VolumeCapacityHistoryViewTests
     }
 
     [Fact]
+    public void BlockedWriteCanStillDisplayOnlyPreviouslySavedActualPoints()
+    {
+        var sample = Sample(0, 123);
+        var data = VolumeCapacityHistoryView.Project(Entry(),
+            new(VolumeCapacityHistoryStatus.WriteBlocked, [sample]));
+        Assert.Single(data.Points);
+        Assert.Equal(123L, Assert.Single(data.Samples).FreeBytes);
+        Assert.Null(data.Change);
+        Assert.Empty(VolumeCapacityHistoryView.Project(Entry(),
+            new(VolumeCapacityHistoryStatus.WriteBlocked, [])).Points);
+    }
+
+    [Fact]
     public void RecoveryCanDisplayOnlyActuallyReturnedBackupPoints()
     {
         var sample = Sample(0, 123);

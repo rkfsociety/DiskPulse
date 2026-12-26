@@ -18,7 +18,7 @@ public sealed record VolumeCapacitySample(
 
 public enum VolumeCapacityHistoryStatus
 {
-    Available, Empty, Saved, Unchanged, BackupAvailable, RecoveryRequired, Busy, Unavailable
+    Available, Empty, Saved, Unchanged, BackupAvailable, RecoveryRequired, Busy, Unavailable, WriteBlocked
 }
 
 public sealed record VolumeCapacityHistoryResult(
@@ -41,6 +41,8 @@ public sealed class VolumeCapacityHistoryService
     internal const int MaximumSamples = 16000;
     internal const int MaximumFileBytes = 4 * 1024 * 1024;
     private const int SchemaVersion = 1;
+    private const FileAttributes UnsafeAttributes = FileAttributes.ReparsePoint | FileAttributes.Offline |
+        FileAttributes.Device | (FileAttributes)0x00040000 | (FileAttributes)0x00400000;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -53,9 +55,11 @@ public sealed class VolumeCapacityHistoryService
     private string BackupPath => _path + ".bak";
     private string LockPath => _path + ".lock";
     private string QuarantinePath => _path + ".corrupt";
+    private string StagingPath => _path + ".tmp";
 
     private sealed record HistoryDocument(int Version, VolumeCapacitySample[] Samples);
-    private enum FileState { Missing, Valid, Invalid }
+    private enum FileState { Missing, Valid, Invalid, Unsafe }
+    private enum PathKind { Missing, Expected, Unsafe }
     private sealed record FileRead(FileState State, VolumeCapacitySample[] Samples);
 
     private VolumeCapacityHistoryService(string dataDirectory) =>
@@ -151,7 +155,11 @@ public sealed class VolumeCapacityHistoryService
                 || raw.Samples.SequenceEqual(bounded))
                 return new(VolumeCapacityHistoryStatus.Unchanged, bounded);
 
-            WriteAtomic(bounded, raw.State == FileState.Valid ? BackupPath : null);
+            // Не заменяем неизвестный резервный файл и не удаляем старый staging.
+            // Возвращаем именно сохранённые точки, а не новые несохранённые данные.
+            if (!TryWriteAtomic(bounded, raw.State == FileState.Valid ? BackupPath : null,
+                    allowReplaceBackup: raw.State == FileState.Valid))
+                return new(VolumeCapacityHistoryStatus.WriteBlocked, old.Samples);
             return new(VolumeCapacityHistoryStatus.Saved, bounded);
         }, createDirectory: true);
 
@@ -166,13 +174,19 @@ public sealed class VolumeCapacityHistoryService
             var primary = ReadFile(_path);
             if (primary.State == FileState.Valid)
                 return new(VolumeCapacityHistoryStatus.Available, Bound(primary.Samples, now));
+            if (primary.State == FileState.Unsafe)
+                return new(VolumeCapacityHistoryStatus.Unavailable, []);
             var backup = ReadFile(BackupPath);
-            if (backup.State != FileState.Valid || File.Exists(QuarantinePath))
+            if (backup.State == FileState.Unsafe)
+                return new(VolumeCapacityHistoryStatus.Unavailable, []);
+            if (backup.State != FileState.Valid || InspectPath(QuarantinePath, directory: false) != PathKind.Missing)
                 return new(VolumeCapacityHistoryStatus.RecoveryRequired,
                     backup.State == FileState.Valid ? Bound(backup.Samples, now) : []);
             // Копируем проверенную копию целиком: восстановление на фоне
             // отката часов не должно удалять точки с более поздними датами.
-            WriteAtomic(backup.Samples, primary.State == FileState.Invalid ? QuarantinePath : null);
+            if (!TryWriteAtomic(backup.Samples, primary.State == FileState.Invalid ? QuarantinePath : null,
+                    allowReplaceBackup: false))
+                return new(VolumeCapacityHistoryStatus.RecoveryRequired, Bound(backup.Samples, now));
             return new(VolumeCapacityHistoryStatus.Saved, Bound(backup.Samples, now));
         }, createDirectory: false);
 
@@ -181,7 +195,11 @@ public sealed class VolumeCapacityHistoryService
         var primary = observedPrimary ?? ReadFile(_path);
         if (primary.State == FileState.Valid)
             return new(VolumeCapacityHistoryStatus.Available, Bound(primary.Samples, now));
+        if (primary.State == FileState.Unsafe)
+            return new(VolumeCapacityHistoryStatus.Unavailable, []);
         var backup = ReadFile(BackupPath);
+        if (backup.State == FileState.Unsafe)
+            return new(VolumeCapacityHistoryStatus.Unavailable, []);
         if (backup.State == FileState.Valid)
             return new(VolumeCapacityHistoryStatus.BackupAvailable, Bound(backup.Samples, now));
         if (primary.State == FileState.Missing && backup.State == FileState.Missing)
@@ -195,8 +213,18 @@ public sealed class VolumeCapacityHistoryService
         try
         {
             var directory = Path.GetDirectoryName(_path)!;
-            if (createDirectory) Directory.CreateDirectory(directory);
-            else if (!Directory.Exists(directory)) return new(VolumeCapacityHistoryStatus.Empty, []);
+            // До создания папки проверяем уже существующие предки, а после
+            // создания повторяем проверку. Не идём по видимым ссылкам.
+            if (!IsSafeDirectoryChain(allowMissing: true))
+                return new(VolumeCapacityHistoryStatus.Unavailable, []);
+            if (InspectPath(directory, directory: true) == PathKind.Missing)
+            {
+                if (!createDirectory) return new(VolumeCapacityHistoryStatus.Empty, []);
+                Directory.CreateDirectory(directory);
+            }
+            if (!IsSafeDirectoryChain(allowMissing: false) ||
+                InspectPath(LockPath, directory: false) == PathKind.Unsafe)
+                return new(VolumeCapacityHistoryStatus.Unavailable, []);
 
             FileStream lease;
             try
@@ -206,9 +234,17 @@ public sealed class VolumeCapacityHistoryService
                 lease = new FileStream(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException) { return new(VolumeCapacityHistoryStatus.Busy, []); }
-            using (lease) return operation();
+            using (lease)
+            {
+                // Файл блокировки не содержит данных и не изменяется.
+                if (lease.Length != 0 || InspectPath(LockPath, directory: false) != PathKind.Expected ||
+                    !IsSafeDirectoryChain(allowMissing: false))
+                    return new(VolumeCapacityHistoryStatus.Unavailable, []);
+                return operation();
+            }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
+            System.Security.SecurityException or NotSupportedException)
         {
             return new(VolumeCapacityHistoryStatus.Unavailable, []);
         }
@@ -218,6 +254,9 @@ public sealed class VolumeCapacityHistoryService
     {
         try
         {
+            var pathState = InspectPath(path, directory: false);
+            if (pathState == PathKind.Missing) return new(FileState.Missing, []);
+            if (pathState != PathKind.Expected) return new(FileState.Unsafe, []);
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (stream.Length is <= 0 or > MaximumFileBytes)
                 return new(FileState.Invalid, []);
@@ -246,29 +285,98 @@ public sealed class VolumeCapacityHistoryService
         catch (JsonException) { return new(FileState.Invalid, []); }
     }
 
-    private void WriteAtomic(VolumeCapacitySample[] samples, string? backup)
+    // Проверка видимых атрибутов и ссылок в каталоге, принадлежащем приложению.
+    // Это не нативный handle-based sandbox против локальной конкурентной подмены.
+    private bool IsSafeDirectoryChain(bool allowMissing)
+    {
+        string directory = Path.GetDirectoryName(_path)!;
+        if (OperatingSystem.IsWindows())
+        {
+            string? root = Path.GetPathRoot(directory);
+            if (root is not { Length: 3 } || !char.IsAsciiLetter(root[0]) || root[1] != ':' || root[2] != '\\' ||
+                new DriveInfo(root).DriveType is not (DriveType.Fixed or DriveType.Removable))
+                return false;
+        }
+        for (DirectoryInfo? current = new(directory); current is not null; current = current.Parent)
+        {
+            var state = InspectPath(current.FullName, directory: true);
+            if (state == PathKind.Unsafe || (!allowMissing && state == PathKind.Missing)) return false;
+        }
+        return true;
+    }
+
+    private static PathKind InspectPath(string path, bool directory)
+    {
+        try
+        {
+            FileSystemInfo info = directory ? new DirectoryInfo(path) : new FileInfo(path);
+            if (info.LinkTarget is not null) return PathKind.Unsafe;
+            var attributes = File.GetAttributes(path);
+            if ((attributes & UnsafeAttributes) != 0 ||
+                ((attributes & FileAttributes.Directory) != 0) != directory)
+                return PathKind.Unsafe;
+            return PathKind.Expected;
+        }
+        catch (FileNotFoundException) { return PathKind.Missing; }
+        catch (DirectoryNotFoundException) { return PathKind.Missing; }
+    }
+
+    private bool CanPublish(string? backup, bool allowReplaceBackup)
+    {
+        if (!IsSafeDirectoryChain(allowMissing: false)) return false;
+        var primary = InspectPath(_path, directory: false);
+        if (backup is null) return primary == PathKind.Missing;
+        if (primary != PathKind.Expected) return false;
+        var target = InspectPath(backup, directory: false);
+        if (target == PathKind.Missing) return true;
+        if (target != PathKind.Expected || !allowReplaceBackup) return false;
+        try { return ReadFile(backup).State == FileState.Valid; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private bool TryWriteAtomic(VolumeCapacitySample[] samples, string? backup, bool allowReplaceBackup)
     {
         var data = JsonSerializer.SerializeToUtf8Bytes(new HistoryDocument(SchemaVersion, samples), JsonOptions);
         if (data.Length > MaximumFileBytes) throw new IOException("Capacity history size limit exceeded.");
-        var temp = _path + ".tmp";
+        if (!CanPublish(backup, allowReplaceBackup) || InspectPath(StagingPath, directory: false) != PathKind.Missing)
+            return false;
+        bool ownsStaging = false;
         try
         {
-            File.Delete(temp);
-            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            // CreateNew не заменяет заранее существующий файл. Неизвестный
+            // staging после сбоя сохраняется до ручной проверки.
+            using (var stream = new FileStream(StagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                ownsStaging = true;
                 stream.Write(data);
                 stream.Flush(flushToDisk: true);
             }
+            if (!CanPublish(backup, allowReplaceBackup) ||
+                InspectPath(StagingPath, directory: false) != PathKind.Expected)
+                return false;
             if (backup is not null)
-                File.Replace(temp, _path, backup);
+                File.Replace(StagingPath, _path, backup);
             else
-                File.Move(temp, _path, overwrite: false);
+                File.Move(StagingPath, _path, overwrite: false);
+            ownsStaging = false;
+            return true;
         }
         finally
         {
-            // Fixed staging filename is bounded; a crash before replace leaves the
-            // authoritative primary untouched and the next writer reuses staging.
-            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            // Только созданный этой операцией staging и только при безопасных
+            // видимых путях. Не трогаем чужие или оставленные ранее файлы.
+            if (ownsStaging)
+            {
+                try
+                {
+                    if (IsSafeDirectoryChain(allowMissing: false) &&
+                        InspectPath(StagingPath, directory: false) == PathKind.Expected)
+                        File.Delete(StagingPath);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 

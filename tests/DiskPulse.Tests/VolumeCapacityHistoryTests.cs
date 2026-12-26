@@ -22,6 +22,127 @@ public sealed class VolumeCapacityHistoryTests : IDisposable
         new(at, entries, true);
 
     [Fact]
+    public void UnknownStagingAndBackupNeverGetOverwrittenAndOldSamplesStayReadable()
+    {
+        Assert.Equal(VolumeCapacityHistoryStatus.Saved, Service.Record(Snapshot(Start, Entry()), Start).Status);
+        string before = File.ReadAllText(Primary);
+        string staging = Primary + ".tmp";
+        string backup = Primary + ".bak";
+        var later = Start.AddHours(1);
+        File.WriteAllText(staging, "unrecognized staging sentinel");
+        var blocked = Service.Record(Snapshot(later, Entry(free: 500)), later);
+        Assert.Equal(VolumeCapacityHistoryStatus.WriteBlocked, blocked.Status);
+        Assert.Equal(600L, Assert.Single(blocked.Samples).FreeBytes);
+        Assert.Equal(before, File.ReadAllText(Primary));
+        Assert.Equal("unrecognized staging sentinel", File.ReadAllText(staging));
+        Assert.Equal(VolumeCapacityHistoryStatus.Available, Service.Read(later).Status);
+
+        File.Delete(staging); // только синтетический fixture
+        File.WriteAllText(backup, "unrecognized backup sentinel");
+        blocked = Service.Record(Snapshot(later, Entry(free: 500)), later);
+        Assert.Equal(VolumeCapacityHistoryStatus.WriteBlocked, blocked.Status);
+        Assert.Equal(600L, Assert.Single(blocked.Samples).FreeBytes);
+        Assert.Equal(before, File.ReadAllText(Primary));
+        Assert.Equal("unrecognized backup sentinel", File.ReadAllText(backup));
+        Assert.False(File.Exists(staging));
+    }
+
+    [Fact]
+    public void PendingStagingBlocksFirstWriteAndExplicitRecoveryWithoutLosingFiles()
+    {
+        Directory.CreateDirectory(_directory);
+        string staging = Primary + ".tmp";
+        File.WriteAllText(staging, "old staging");
+        Assert.Equal(VolumeCapacityHistoryStatus.WriteBlocked, Service.Record(Snapshot(Start, Entry()), Start).Status);
+        Assert.False(File.Exists(Primary));
+        Assert.Equal("old staging", File.ReadAllText(staging));
+        File.Delete(staging);
+        Service.Record(Snapshot(Start, Entry()), Start);
+        var later = Start.AddHours(1);
+        Service.Record(Snapshot(later, Entry(free: 500)), later);
+        var backup = File.ReadAllText(Primary + ".bak");
+        File.WriteAllText(Primary, "broken primary");
+        File.WriteAllText(staging, "old staging");
+        var recovery = Service.RecoverBackup(later);
+        Assert.Equal(VolumeCapacityHistoryStatus.RecoveryRequired, recovery.Status);
+        Assert.Equal(600L, Assert.Single(recovery.Samples).FreeBytes);
+        Assert.Equal("broken primary", File.ReadAllText(Primary));
+        Assert.Equal("old staging", File.ReadAllText(staging));
+        Assert.Equal(backup, File.ReadAllText(Primary + ".bak"));
+        Assert.False(File.Exists(Primary + ".corrupt"));
+    }
+
+    [Fact]
+    public void UnexpectedPathKindsAndNonemptyLockAreNotTouched()
+    {
+        Directory.CreateDirectory(_directory);
+        Directory.CreateDirectory(Primary);
+        string sentinel = Path.Combine(Primary, "sentinel");
+        File.WriteAllText(sentinel, "not history");
+        Assert.Equal(VolumeCapacityHistoryStatus.Unavailable, Service.Read(Start).Status);
+        Assert.Equal(VolumeCapacityHistoryStatus.Unavailable, Service.Record(Snapshot(Start, Entry()), Start).Status);
+        Assert.Equal("not history", File.ReadAllText(sentinel));
+        Directory.Delete(Primary, recursive: true);
+        Service.Record(Snapshot(Start, Entry()), Start);
+        string before = File.ReadAllText(Primary);
+
+        File.WriteAllText(Primary + ".lock", "foreign lock");
+        Assert.Equal(VolumeCapacityHistoryStatus.Unavailable, Service.Read(Start).Status);
+        Assert.Equal("foreign lock", File.ReadAllText(Primary + ".lock"));
+        File.Delete(Primary + ".lock");
+        Directory.CreateDirectory(Primary + ".tmp");
+        string child = Path.Combine(Primary + ".tmp", "child");
+        File.WriteAllText(child, "foreign directory");
+        var later = Start.AddHours(1);
+        Assert.Equal(VolumeCapacityHistoryStatus.WriteBlocked, Service.Record(Snapshot(later, Entry(free: 500)), later).Status);
+        Assert.Equal("foreign directory", File.ReadAllText(child));
+        Assert.Equal(before, File.ReadAllText(Primary));
+    }
+
+    [Fact]
+    public void VisibleLinksInDataDirectoryAndHistoryFilesAreNotFollowed()
+    {
+        // Linux CI не требует особых прав для fixture-симлинков. Windows
+        // без Developer Mode может запретить их создание; там проверяются
+        // предыдущие тесты неожиданных типов и сохранности файлов.
+        if (!OperatingSystem.IsLinux()) return;
+        Directory.CreateDirectory(_directory);
+        string real = Path.Combine(_directory, "real");
+        Directory.CreateDirectory(real);
+        string alias = Path.Combine(_directory, "alias");
+        Directory.CreateSymbolicLink(alias, real);
+        var linkedStore = VolumeCapacityHistoryService.FromDataDirectory(Path.Combine(alias, "new"));
+        Assert.Equal(VolumeCapacityHistoryStatus.Unavailable, linkedStore.Record(Snapshot(Start, Entry()), Start).Status);
+        Assert.False(Directory.Exists(Path.Combine(real, "new")));
+
+        string sentinel = Path.Combine(real, "sentinel");
+        File.WriteAllText(sentinel, "unrelated bytes");
+        foreach (var suffix in new[] { "", ".bak", ".lock" })
+        {
+            string target = Primary + suffix;
+            // Первичная история отсутствует для проверки backup. Блокировка
+            // создана предыдущим чтением, её удаляет только fixture.
+            if (File.Exists(target)) File.Delete(target);
+            File.CreateSymbolicLink(target, sentinel);
+            Assert.Equal(VolumeCapacityHistoryStatus.Unavailable, Service.Read(Start).Status);
+            Assert.Equal("unrelated bytes", File.ReadAllText(sentinel));
+            Assert.NotNull(new FileInfo(target).LinkTarget);
+            File.Delete(target);
+        }
+
+        Assert.Equal(VolumeCapacityHistoryStatus.Saved, Service.Record(Snapshot(Start, Entry()), Start).Status);
+        string before = File.ReadAllText(Primary);
+        File.CreateSymbolicLink(Primary + ".tmp", sentinel);
+        var later = Start.AddHours(1);
+        Assert.Equal(VolumeCapacityHistoryStatus.WriteBlocked, Service.Record(Snapshot(later, Entry(free: 500)), later).Status);
+        Assert.Equal(before, File.ReadAllText(Primary));
+        Assert.Equal("unrelated bytes", File.ReadAllText(sentinel));
+        Assert.NotNull(new FileInfo(Primary + ".tmp").LinkTarget);
+        File.Delete(Primary + ".tmp");
+        Directory.Delete(alias);
+    }
+
+    [Fact]
     public void VolumeIdentityIsCanonicalAndNeverDependsOnMountOrPhysicalName()
     {
         Assert.True(VolumeCapacityHistoryService.TryGetVolumeKey(Entry(), out var key));

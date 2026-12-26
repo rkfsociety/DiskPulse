@@ -89,6 +89,9 @@ public sealed class VolumeCapacityHistoryView : UserControl
                 "History requires explicit recovery; no new points were saved."),
             VolumeCapacityHistoryStatus.Busy => L("История занята. Повторите обновление позже.",
                 "History is busy. Refresh again later."),
+            VolumeCapacityHistoryStatus.WriteBlocked => L(
+                "Запись истории заблокирована неизвестным или небезопасным служебным файлом. Показаны ранее сохранённые точки; новые не записаны.",
+                "History write is blocked by an unknown or unsafe storage file. Showing previously saved samples; no new points were saved."),
             VolumeCapacityHistoryStatus.Unavailable => L("История недоступна.",
                 "History is unavailable."),
             _ => null

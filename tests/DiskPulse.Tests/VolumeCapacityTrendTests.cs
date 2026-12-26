@@ -138,7 +138,7 @@ public sealed class VolumeCapacityTrendTests
     {
         var samples = Falling();
         foreach (var state in new[] { VolumeCapacityHistoryStatus.BackupAvailable, VolumeCapacityHistoryStatus.RecoveryRequired,
-            VolumeCapacityHistoryStatus.Unavailable, VolumeCapacityHistoryStatus.Busy })
+            VolumeCapacityHistoryStatus.Unavailable, VolumeCapacityHistoryStatus.Busy, VolumeCapacityHistoryStatus.WriteBlocked })
             Assert.Equal(VolumeCapacityTrendStatus.Unavailable, Estimate(samples, samples[^1].FreeBytes, status: state).Status);
         Assert.Equal(VolumeCapacityTrendStatus.Unavailable, Estimate(samples, samples[^1].FreeBytes, unique: false).Status);
         var different = VolumeCapacityTrendService.Estimate(Entry(samples[^1].FreeBytes, id: Second),
