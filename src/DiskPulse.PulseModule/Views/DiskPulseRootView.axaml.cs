@@ -37,6 +37,9 @@ public partial class DiskPulseRootView : UserControl
     private CancellationTokenSource? _usageCts;
     private ProgramsView? _programsView;
     private bool _isBusy;
+    private bool _disposed;
+    private object? _cleanupPreparation;
+    private bool _preparingCleanup => _cleanupPreparation is not null;
     private DateTimeOffset _ringAnimStart;
     private IReadOnlyList<DiskUsageSegment>? _pendingSegments;
 
@@ -103,14 +106,13 @@ public partial class DiskPulseRootView : UserControl
 
     public void DisposeResources()
     {
+        if (_disposed) return;
+        _disposed = true;
         _ringAnimationTimer.Stop();
         _ringAnimationTimer.Tick -= RingAnimationTimer_Tick;
+        // Владелец операции освобождает CTS в finally после завершения чтения.
         _activeOperationCts?.Cancel();
-        _activeOperationCts?.Dispose();
-        _activeOperationCts = null;
         _usageCts?.Cancel();
-        _usageCts?.Dispose();
-        _usageCts = null;
         _programsView?.DisposeResources();
         _programsView = null;
     }
@@ -218,23 +220,25 @@ public partial class DiskPulseRootView : UserControl
         }
     }
 
-    private async Task RefreshDiskUsageAsync(bool forceRefresh = false)
+    private async Task RefreshDiskUsageAsync(bool forceRefresh = false, bool preserveStatus = false)
     {
+        if (_disposed) return;
         _usageCts?.Cancel();
-        _usageCts?.Dispose();
-        _usageCts = new CancellationTokenSource();
-        var token = _usageCts.Token;
+        using var operation = new CancellationTokenSource();
+        _usageCts = operation;
+        var token = operation.Token;
+        var roots = _selectedDrives.ToArray();
 
         try
         {
-            var snapshot = await _diskUsageService.ReadAsync(_selectedDrives, token, forceRefresh);
-            if (snapshot is null || token.IsCancellationRequested)
+            var snapshot = await _diskUsageService.ReadAsync(roots, token, forceRefresh);
+            if (_disposed || snapshot is null || token.IsCancellationRequested || !ReferenceEquals(_usageCts, operation))
             {
                 return;
             }
 
             _lastDiskUsage = snapshot;
-            ApplyDiskUsageSnapshot(snapshot);
+            ApplyDiskUsageSnapshot(snapshot, preserveStatus);
             ScanOrCleanupCompleted?.Invoke();
         }
         catch (OperationCanceledException)
@@ -242,11 +246,15 @@ public partial class DiskPulseRootView : UserControl
         }
         catch (Exception ex)
         {
-            _hostContext.Logger.Warn($"Не удалось обновить диаграмму использования диска: {ex.Message}");
+            if (!_disposed) _hostContext.Logger.Warn($"Не удалось обновить диаграмму использования диска: {ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_usageCts, operation)) _usageCts = null;
         }
     }
 
-    private void ApplyDiskUsageSnapshot(DiskUsageSnapshot snapshot)
+    private void ApplyDiskUsageSnapshot(DiskUsageSnapshot snapshot, bool preserveStatus)
     {
         var freeBytes = snapshot.Segments.FirstOrDefault(s => s.Name == "Свободно")?.Bytes ?? 0;
         var freePercent = snapshot.TotalBytes > 0 ? Math.Clamp(freeBytes * 100d / snapshot.TotalBytes, 0, 100) : 0;
@@ -255,7 +263,7 @@ public partial class DiskPulseRootView : UserControl
         FreeSpaceText.Text = $"{freePercent:0}%";
         FreeSpaceProgress.Value = usedPercent;
 
-        if (_lastScanResult is null && !_isBusy)
+        if (!preserveStatus && _lastScanResult is null && !_isBusy)
         {
             StatusDetails.Text = $"Всего {ByteSizeFormatter.Format(snapshot.TotalBytes)}, свободно {ByteSizeFormatter.Format(freeBytes)}. Нажмите «Начать проверку».";
         }
@@ -408,6 +416,7 @@ public partial class DiskPulseRootView : UserControl
 
     private void ProgramsNavigation_Click(object? sender, RoutedEventArgs e)
     {
+        if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(ProgramsNavButton);
         _programsView ??= new ProgramsView(_hostContext);
         ShowSubView(_programsView);
@@ -421,6 +430,7 @@ public partial class DiskPulseRootView : UserControl
 
     private void SettingsNavigation_Click(object? sender, RoutedEventArgs e)
     {
+        if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(SettingsNavButton);
         ShowSubView(new SettingsView(
             _minimumFileAgeHours,
@@ -452,15 +462,28 @@ public partial class DiskPulseRootView : UserControl
 
     private void OpenDriveSelectionView()
     {
+        if (_disposed || _isBusy || _preparingCleanup) return;
         SetActiveNavButton(HomeNavButton);
         ShowSubView(new DriveSelectionView(
             _selectedDrives,
             _storageService,
             drives =>
             {
+                if (_disposed || _isBusy || _preparingCleanup) return;
                 _selectedDrives = drives;
                 _settingsService.SaveSelectedDrives(drives);
                 _lastScanResult = null;
+                _lastDiskUsage = null;
+                _pendingSegments = null;
+                _ringAnimationTimer.Stop();
+                DrawRing([], 0, 0);
+                DiskLegendPanel.Children.Clear();
+                FreeSpaceText.Text = "—";
+                FreeSpaceProgress.Value = 0;
+                ResetScanValues();
+                StatusText.Text = "Ожидание проверки";
+                StatusDetails.Text = "Обновляем сведения по выбранным томам...";
+                UpdateActionButtons();
                 UpdateSidebarDriveSummary();
                 ShowHomeView();
                 _ = RefreshDiskUsageAsync(forceRefresh: true);
@@ -471,7 +494,7 @@ public partial class DiskPulseRootView : UserControl
 
     private void DetailsButton_Click(object? sender, RoutedEventArgs e)
     {
-        if (_lastScanResult is null)
+        if (_disposed || _isBusy || _preparingCleanup || _lastScanResult is null)
         {
             return;
         }
@@ -516,55 +539,69 @@ public partial class DiskPulseRootView : UserControl
 
     private void CancelScanButton_Click(object? sender, RoutedEventArgs e)
     {
-        _activeOperationCts?.Cancel();
+        if (_disposed || _activeOperationCts is null) return;
+        _activeOperationCts.Cancel();
         CancelScanButton.IsEnabled = false;
         StatusDetails.Text = "Отменяю проверку…";
     }
 
-    private async Task RunScanAsync()
+    private async Task<bool> RunScanAsync(bool fromCleanupPreparation = false)
     {
-        if (_isBusy)
+        if (_disposed || _isBusy || (_preparingCleanup && !fromCleanupPreparation))
         {
-            return;
+            return false;
         }
 
         SetBusyState(true, "Сканируем временные файлы и кэши...");
-        _excludedPaths.Clear();
-        _activeOperationCts?.Dispose();
-        _activeOperationCts = new CancellationTokenSource();
-        var token = _activeOperationCts.Token;
+        using var operation = new CancellationTokenSource();
+        _activeOperationCts = operation;
+        var token = operation.Token;
         CancelScanButton.IsVisible = true;
         CancelScanButton.IsEnabled = true;
 
         var progress = new Progress<ScanProgress>(p =>
         {
-            StatusDetails.Text = $"{p.Stage}: найдено {p.FilesFound:N0} файлов ({ByteSizeFormatter.Format(p.BytesFound)})...";
+            if (IsCurrentOperation(operation))
+                StatusDetails.Text = $"{p.Stage}: найдено {p.FilesFound:N0} файлов ({ByteSizeFormatter.Format(p.BytesFound)})...";
         });
 
+        string? error = null;
         try
         {
-            _lastScanResult = await _scanService.ScanAsync(_selectedDrives, token, progress, _permanentExclusions);
-            _hostContext.Logger.Info($"Сканирование завершено: найдено {_lastScanResult.TotalFiles} объектов ({ByteSizeFormatter.Format(_lastScanResult.TotalBytes)}).");
+            var result = await _scanService.ScanAsync(_selectedDrives, token, progress, _permanentExclusions);
+            token.ThrowIfCancellationRequested();
+            if (!IsCurrentOperation(operation)) return false;
+            _lastScanResult = result;
+            _excludedPaths.Clear();
+            _hostContext.Logger.Info($"Сканирование завершено: найдено {result.TotalFiles} объектов ({ByteSizeFormatter.Format(result.TotalBytes)}).");
             UpdateScanSummaryUI();
-            ScanOrCleanupCompleted?.Invoke();
+            return true;
         }
         catch (OperationCanceledException)
         {
-            StatusText.Text = "Проверка отменена";
-            StatusDetails.Text = "Результат проверки не изменён.";
+            if (!_disposed)
+            {
+                StatusText.Text = "Проверка отменена";
+                StatusDetails.Text = "Результат проверки не изменён.";
+            }
         }
         catch (Exception ex)
         {
-            StatusText.Text = "Ошибка проверки";
-            StatusDetails.Text = ex.Message;
-            _hostContext.Logger.Error("Ошибка сканирования", ex);
-            await _hostContext.Dialogs.ShowErrorAsync("Ошибка проверки", ex.Message);
+            if (!_disposed)
+            {
+                StatusText.Text = "Ошибка проверки";
+                StatusDetails.Text = ex.Message;
+                _hostContext.Logger.Error("Ошибка сканирования", ex);
+                error = ex.Message;
+            }
         }
         finally
         {
-            CancelScanButton.IsVisible = false;
-            SetBusyState(false);
+            EndOperation(operation);
         }
+        if (error is not null && !_disposed)
+            await _hostContext.Dialogs.ShowErrorAsync("Ошибка проверки", error);
+        return false;
     }
 
     private void UpdateScanSummaryUI()
@@ -613,8 +650,7 @@ public partial class DiskPulseRootView : UserControl
             ? $"Объём: {ByteSizeFormatter.Format(totalBytes)}. Перед удалением будет запрос подтверждения."
             : "Мусорных файлов не обнаружено.";
 
-        CleanButton.IsEnabled = totalCount > 0;
-        DetailsButton.IsEnabled = _lastScanResult.UserTempFiles.Count + _lastScanResult.WindowsTempFiles.Count + _lastScanResult.DevCacheFilesOrEmpty.Count > 0;
+        UpdateActionButtons();
     }
 
     private long GetIncludedBytes(ScanResult result) =>
@@ -633,11 +669,28 @@ public partial class DiskPulseRootView : UserControl
 
     private async Task RunCleanAsync()
     {
-        if (_isBusy || _lastScanResult is null)
+        if (_disposed || _isBusy || _preparingCleanup || _lastScanResult is null)
         {
             return;
         }
 
+        var preparation = new object();
+        _cleanupPreparation = preparation;
+        UpdateActionButtons();
+        try { await PrepareAndRunCleanAsync(preparation); }
+        finally
+        {
+            if (ReferenceEquals(_cleanupPreparation, preparation))
+            {
+                _cleanupPreparation = null;
+                if (!_disposed) UpdateActionButtons();
+            }
+        }
+    }
+
+    private async Task PrepareAndRunCleanAsync(object preparation)
+    {
+        if (_lastScanResult is null) return;
         var delUser = UserTempCheckBox.IsChecked == true;
         var delSystem = WindowsTempCheckBox.IsChecked == true;
         var delBin = RecycleBinCheckBox.IsChecked == true;
@@ -658,14 +711,14 @@ public partial class DiskPulseRootView : UserControl
                 cancelText: "Продолжить так");
             if (rescan)
             {
-                await RunScanAsync();
-                if (_lastScanResult is null)
+                if (!await RunScanAsync(fromCleanupPreparation: true) || _lastScanResult is null)
                 {
                     return;
                 }
             }
         }
 
+        if (_disposed || _lastScanResult is null || !ReferenceEquals(_cleanupPreparation, preparation)) return;
         var scopeParts = new List<string>();
         if (delUser) scopeParts.Add("Пользовательские кэши");
         if (delSystem) scopeParts.Add("Системный Temp");
@@ -689,27 +742,36 @@ public partial class DiskPulseRootView : UserControl
             confirmText: "Очистить",
             cancelText: "Отмена",
             isDestructive: true);
-        if (!confirmed)
+        if (!confirmed || _disposed || _lastScanResult is null || !ReferenceEquals(_cleanupPreparation, preparation))
         {
             return;
         }
 
+        // Захватываем подтверждённый снимок; после начала удаления он устаревает
+        // даже при отмене или частичном результате и не должен повторно удаляться.
+        var confirmedScan = _lastScanResult;
+        _lastScanResult = null;
+        ResetScanValues();
+        _cleanupPreparation = null;
         SetBusyState(true, "Удаляем выбранные файлы...");
-        _activeOperationCts?.Dispose();
-        _activeOperationCts = new CancellationTokenSource();
-        var token = _activeOperationCts.Token;
+        using var operation = new CancellationTokenSource();
+        _activeOperationCts = operation;
+        var token = operation.Token;
+        string? completionReport = null;
+        string? failure = null;
 
         try
         {
             var progress = new Progress<CleanupProgress>(p =>
             {
-                StatusDetails.Text = $"{p.Stage}: удалено {p.DeletedFiles:N0} ({ByteSizeFormatter.Format(p.ReclaimedBytes)})...";
+                if (IsCurrentOperation(operation))
+                    StatusDetails.Text = $"{p.Stage}: удалено {p.DeletedFiles:N0} ({ByteSizeFormatter.Format(p.ReclaimedBytes)})...";
             });
 
             // Шаг 1: без повышения прав удаляем пользовательские файлы, dev-кэши, корзину (и системные, только если уже Elevated).
             var localDeleteSystem = delSystem && _hostContext.Elevation.IsElevated;
             var localResult = await _scanService.DeleteAsync(
-                _lastScanResult,
+                confirmedScan,
                 _selectedDrives,
                 delUser,
                 localDeleteSystem,
@@ -732,8 +794,10 @@ public partial class DiskPulseRootView : UserControl
             // Шаг 2: если отмечены системные временные файлы и прав недостаточно — делегируем в DiskPulse.Helper.
             if (needsHelperForSystem)
             {
+                token.ThrowIfCancellationRequested();
+                if (!IsCurrentOperation(operation)) return;
                 StatusDetails.Text = "Запускаем повышенную очистку системных файлов (DiskPulse.Helper)...";
-                var helperResult = await RunElevatedSystemCleanupAsync(_lastScanResult.WindowsTempFiles, token);
+                var helperResult = await RunElevatedSystemCleanupAsync(confirmedScan.WindowsTempFiles, token);
                 if (helperResult is not null)
                 {
                     deletedTotal += helperResult.DeletedFiles;
@@ -756,37 +820,48 @@ public partial class DiskPulseRootView : UserControl
                          (skippedTotal > 0 ? $"\nПропущено: {skippedTotal:N0}" + (string.IsNullOrEmpty(skipDetails) ? "" : $" ({skipDetails})") : string.Empty) +
                          (string.IsNullOrEmpty(helperWarning) ? string.Empty : $"\n\n{helperWarning}");
 
-            await _hostContext.Dialogs.ShowInfoAsync("Очистка завершена", report);
-
-            _lastScanResult = null;
-            UserTempValue.Text = "—";
-            WindowsTempValue.Text = "—";
-            RecycleBinValue.Text = "—";
-            UserTempSubtitle.Text = "Очищено";
-            WindowsTempSubtitle.Text = "Очищено";
-            RecycleBinSubtitle.Text = "Очищено";
-            StatusText.Text = "Очистка выполнена";
+            if (_disposed) return;
+            completionReport = report;
+            // Не обещаем, что категория пуста, пока не выполнено новое сканирование.
+            UserTempSubtitle.Text = delUser ? "Требуется проверка" : "Не выбрано";
+            WindowsTempSubtitle.Text = delSystem ? "Требуется проверка" : "Не выбрано";
+            RecycleBinSubtitle.Text = delBin ? "Требуется проверка" : "Не выбрано";
+            StatusText.Text = skippedTotal > 0 || !string.IsNullOrEmpty(helperWarning)
+                ? "Очистка завершена с пропусками" : "Очистка выполнена";
             StatusDetails.Text = $"Освобождено {ByteSizeFormatter.Format(reclaimedTotal)}. Нажмите «Начать проверку» для повторного анализа.";
-            CleanButton.IsEnabled = false;
-            DetailsButton.IsEnabled = false;
-
             LoadLatestHistory();
-            await RefreshDiskUsageAsync(forceRefresh: true);
-            ScanOrCleanupCompleted?.Invoke();
         }
         catch (OperationCanceledException)
         {
-            StatusText.Text = "Очистка отменена";
+            if (!_disposed)
+            {
+                StatusText.Text = "Очистка отменена";
+                StatusDetails.Text = "Часть файлов могла быть удалена. Выполните повторную проверку.";
+            }
         }
         catch (Exception ex)
         {
-            _hostContext.Logger.Error("Ошибка при очистке", ex);
-            await _hostContext.Dialogs.ShowErrorAsync("Ошибка очистки", ex.Message);
+            if (!_disposed)
+            {
+                StatusText.Text = "Ошибка очистки";
+                StatusDetails.Text = "Часть файлов могла быть удалена. Выполните повторную проверку.";
+                _hostContext.Logger.Error("Ошибка при очистке", ex);
+                failure = ex.Message;
+            }
         }
         finally
         {
-            SetBusyState(false);
+            // Очистка и расчёт диаграммы имеют разные жизненные циклы.
+            // Сначала разблокируем интерфейс, затем запускаем фоновые чтения.
+            EndOperation(operation);
         }
+
+        if (_disposed) return;
+        _ = RefreshDiskUsageAsync(forceRefresh: true, preserveStatus: true);
+        if (completionReport is not null)
+            await _hostContext.Dialogs.ShowInfoAsync("Очистка завершена", completionReport);
+        else if (failure is not null)
+            await _hostContext.Dialogs.ShowErrorAsync("Ошибка очистки", failure);
     }
 
     private async Task<CleanupResult?> RunElevatedSystemCleanupAsync(IReadOnlyList<ScanFile> systemFiles, CancellationToken cancellationToken)
@@ -825,18 +900,45 @@ public partial class DiskPulseRootView : UserControl
         }
     }
 
+    private bool IsCurrentOperation(CancellationTokenSource operation) =>
+        !_disposed && _isBusy && ReferenceEquals(_activeOperationCts, operation) && !operation.IsCancellationRequested;
+
+    private void EndOperation(CancellationTokenSource operation)
+    {
+        if (!ReferenceEquals(_activeOperationCts, operation)) return;
+        _activeOperationCts = null;
+        if (_disposed) return;
+        CancelScanButton.IsVisible = false;
+        CancelScanButton.IsEnabled = false;
+        SetBusyState(false);
+        ScanOrCleanupCompleted?.Invoke();
+    }
+
+    private void ResetScanValues()
+    {
+        UserTempValue.Text = WindowsTempValue.Text = RecycleBinValue.Text = "—";
+        UserTempSubtitle.Text = WindowsTempSubtitle.Text = RecycleBinSubtitle.Text = "Требуется проверка";
+    }
+
+    private void UpdateActionButtons()
+    {
+        var result = _lastScanResult;
+        ScanButton.IsEnabled = !_isBusy && !_preparingCleanup;
+        DriveButton.IsEnabled = !_isBusy && !_preparingCleanup;
+        CleanButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null && GetIncludedCount(result) > 0;
+        DetailsButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null &&
+            result.UserTempFiles.Count + result.WindowsTempFiles.Count + result.DevCacheFilesOrEmpty.Count > 0;
+    }
+
     private void SetBusyState(bool busy, string? statusText = null)
     {
         _isBusy = busy;
         ScanProgressBar.IsVisible = busy;
-        ScanButton.IsEnabled = !busy;
+        ScanProgressBar.IsIndeterminate = busy;
         ScanButton.Content = busy ? "Выполняется…" : "Начать проверку";
-        DriveButton.IsEnabled = !busy;
+        UpdateActionButtons();
         if (busy)
-        {
-            CleanButton.IsEnabled = false;
             StatusText.Text = statusText ?? "Выполняется...";
-        }
     }
 
     private IBrush FindBrush(string key, string fallbackHex)

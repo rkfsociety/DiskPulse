@@ -1,0 +1,84 @@
+using System.Xml.Linq;
+using Xunit;
+
+namespace Cleaner.Tests;
+
+/// <summary>
+/// Структурные регрессии поверхности, не создающие Avalonia UI и не запускающие очистку.
+/// Реальное расположение и клики дополнительно проверяются в Windows UI после сборки.
+/// </summary>
+public sealed class RootViewOperationContractTests
+{
+    private static string Source(string name)
+    {
+        DirectoryInfo? directory = new(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "DiskPulse.sln")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        return File.ReadAllText(Path.Combine(directory!.FullName, "src", "DiskPulse.PulseModule", "Views", name));
+    }
+
+    private static string Section(string source, string start, string end)
+    {
+        int begin = source.IndexOf(start, StringComparison.Ordinal);
+        Assert.True(begin >= 0, $"Не найдено начало {start}");
+        int finish = source.IndexOf(end, begin + start.Length, StringComparison.Ordinal);
+        Assert.True(finish > begin, $"Не найден конец {end}");
+        return source[begin..finish];
+    }
+
+    [Fact]
+    public void CleanupCompletion_ReleasesForegroundBeforeStartingBackgroundRefresh()
+    {
+        string source = Source("DiskPulseRootView.axaml.cs");
+        string clean = Section(source, "private async Task PrepareAndRunCleanAsync", "private async Task<CleanupResult?>");
+        Assert.Contains("EndOperation(operation);", clean);
+        Assert.Contains("_ = RefreshDiskUsageAsync(forceRefresh: true, preserveStatus: true);", clean);
+        Assert.DoesNotContain("await RefreshDiskUsageAsync", clean);
+        Assert.Contains("Очистка завершена с пропусками", clean);
+        Assert.DoesNotContain("= \"Очищено\"", clean);
+        Assert.True(clean.IndexOf("EndOperation(operation);", StringComparison.Ordinal) <
+                    clean.IndexOf("_ = RefreshDiskUsageAsync", StringComparison.Ordinal));
+        var endOperation = Section(source, "private void EndOperation", "private void ResetScanValues");
+        Assert.Contains("_activeOperationCts = null;", endOperation);
+        Assert.Contains("SetBusyState(false);", endOperation);
+        var busy = Section(source, "private void SetBusyState", "private IBrush FindBrush");
+        Assert.Contains("ScanProgressBar.IsVisible = busy;", busy);
+        Assert.Contains("UpdateActionButtons();", busy);
+        var apply = Section(source, "private void ApplyDiskUsageSnapshot", "private void BuildLegend");
+        Assert.Contains("!preserveStatus && _lastScanResult is null && !_isBusy", apply);
+    }
+
+    [Fact]
+    public void CompletedOrDisposedOperations_CannotPublishLateProgressOrUseOldScan()
+    {
+        string source = Source("DiskPulseRootView.axaml.cs");
+        var scan = Section(source, "private async Task<bool> RunScanAsync", "private void UpdateScanSummaryUI");
+        var clean = Section(source, "private async Task PrepareAndRunCleanAsync", "private async Task<CleanupResult?>");
+        Assert.Contains("if (IsCurrentOperation(operation))", scan);
+        Assert.Contains("if (IsCurrentOperation(operation))", clean);
+        Assert.Contains("ReferenceEquals(_activeOperationCts, operation)", source);
+        Assert.Contains("!operation.IsCancellationRequested", source);
+        Assert.Contains("var confirmedScan = _lastScanResult;", clean);
+        Assert.Contains("_lastScanResult = null;", clean);
+        Assert.True(clean.IndexOf("_lastScanResult = null;", StringComparison.Ordinal) <
+                    clean.IndexOf("_scanService.DeleteAsync(", StringComparison.Ordinal));
+        Assert.Contains("!await RunScanAsync(fromCleanupPreparation: true)", clean);
+        var actions = Section(source, "private void UpdateActionButtons", "private void SetBusyState");
+        Assert.Contains("CleanButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null", actions);
+        Assert.Contains("DetailsButton.IsEnabled = !_isBusy && !_preparingCleanup && result is not null", actions);
+    }
+
+    [Fact]
+    public void HomeView_FillsAvailableWidthWithoutFixedMaximum()
+    {
+        var document = XDocument.Parse(Source("DiskPulseRootView.axaml"));
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var home = document.Descendants().Single(element => (string?)element.Attribute(x + "Name") == "HomeView");
+        Assert.Null(home.Attribute("MaxWidth"));
+        Assert.Equal("Stretch", (string?)home.Attribute("HorizontalAlignment"));
+        var scroll = document.Descendants().Single(element => (string?)element.Attribute(x + "Name") == "HomeScroller");
+        Assert.Equal("Disabled", (string?)scroll.Attribute("HorizontalScrollBarVisibility"));
+        Assert.Contains("MakeResponsive(HeroGrid", Source("DiskPulseRootView.axaml.cs"));
+    }
+}

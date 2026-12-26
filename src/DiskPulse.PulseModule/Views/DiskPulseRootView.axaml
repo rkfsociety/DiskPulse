@@ -83,8 +83,8 @@
 
         <!-- Workspace View Area -->
         <Grid x:Name="Workspace" Grid.Row="1" Grid.Column="1" Margin="28,16,30,18">
-            <ScrollViewer x:Name="HomeScroller">
-            <Grid x:Name="HomeView" RowDefinitions="Auto,Auto,Auto,Auto" VerticalAlignment="Top" MaxWidth="1200">
+            <ScrollViewer x:Name="HomeScroller" HorizontalScrollBarVisibility="Disabled">
+            <Grid x:Name="HomeView" RowDefinitions="Auto,Auto,Auto,Auto" VerticalAlignment="Top" HorizontalAlignment="Stretch">
                 <!-- Greeting Header -->
                 <Grid Grid.Row="0" Margin="0,0,0,14">
                     <StackPanel VerticalAlignment="Center">
