@@ -18,7 +18,7 @@ public partial class SettingsView : UserControl
     private readonly UpdateService _updateService = new();
     private readonly UpdateInstallerService _installerService = new();
     private bool _updateOperationInProgress;
-    private string? _releaseTag;
+    private CleanerRelease? _latestRelease;
     private bool _initializing = true;
 
     public SettingsView()
@@ -109,13 +109,20 @@ public partial class SettingsView : UserControl
 
     private void DrivesButton_Click(object? sender, RoutedEventArgs e) => _openDrives();
 
-    private void ReleaseNotesButton_Click(object? sender, RoutedEventArgs e)
+    private async void ReleaseNotesButton_Click(object? sender, RoutedEventArgs e)
     {
-        if (_releaseTag is null) return;
+        if (_updateOperationInProgress || _latestRelease is not { } release) return;
+        if (release.Notes is not null)
+        {
+            await _hostContext.Dialogs.ShowInfoAsync($"Изменения DiskPulse {release.Version}", release.ReleaseNotesText);
+            return;
+        }
+        // Старые релизы могут не содержать структурированного описания.
+        // Кнопка по-прежнему открывает точную страницу по запросу пользователя.
         try
         {
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                "https://github.com/rkfsociety/DiskPulse/releases/tag/" + _releaseTag) { UseShellExecute = true });
+                "https://github.com/rkfsociety/DiskPulse/releases/tag/" + release.TagName) { UseShellExecute = true });
         }
         catch (Exception ex) { UpdateStatusText.Text = $"Не удалось открыть релиз: {ex.Message}"; }
     }
@@ -141,14 +148,14 @@ public partial class SettingsView : UserControl
             return;
         }
 
+        _latestRelease = null;
         SetUpdateOperationInProgress(true);
         UpdateStatusText.Text = "Проверяем последний релиз на GitHub...";
 
         try
         {
             var release = await _updateService.GetLatestReleaseAsync();
-            _releaseTag = release?.TagName;
-            ReleaseNotesButton.IsEnabled = _releaseTag is not null;
+            _latestRelease = release;
             if (release is null)
             {
                 UpdateStatusText.Text = "Опубликованных релизов пока нет.";
@@ -159,7 +166,7 @@ public partial class SettingsView : UserControl
             if (release.Version.CompareTo(CleanerVersion.Current) <= 0)
             {
                 UpdateStatusText.Text = $"Установлена последняя версия {CleanerVersion.Current}. Проверено {DateTime.Now:dd.MM.yyyy HH:mm:ss}.";
-                await _hostContext.Dialogs.ShowInfoAsync("Обновления DiskPulse", $"Установлена последняя версия {CleanerVersion.Current}.");
+                await _hostContext.Dialogs.ShowInfoAsync("Обновления DiskPulse", $"Установлена последняя версия {CleanerVersion.Current}.\n\n{release.ReleaseNotesText}");
                 return;
             }
 
@@ -168,12 +175,12 @@ public partial class SettingsView : UserControl
                 UpdateStatusText.Text = $"Доступна новая версия {release.Version} на GitHub Releases.";
                 await _hostContext.Dialogs.ShowInfoAsync(
                     "Обновление DiskPulse",
-                    $"Доступна версия {release.Version}. {LinuxUpdateSources.Instructions()}");
+                    $"Доступна версия {release.Version}. {LinuxUpdateSources.Instructions()}\n\n{release.ReleaseNotesText}");
                 return;
             }
 
             UpdateStatusText.Text = $"Доступна версия {release.Version}. Проверено {DateTime.Now:dd.MM.yyyy HH:mm:ss}.";
-            var confirmPrompt = $"Доступна версия {release.Version}. Скачать, проверить SHA-256 и обновить текущую копию?";
+            var confirmPrompt = $"Доступна версия {release.Version}.\n\n{release.ReleaseNotesText}\n\nСкачать, проверить SHA-256 и обновить текущую копию?";
             var install = await _hostContext.Dialogs.ConfirmAsync(
                 "Обновление DiskPulse",
                 confirmPrompt,
@@ -274,6 +281,7 @@ public partial class SettingsView : UserControl
     {
         _updateOperationInProgress = inProgress;
         CheckUpdatesButton.IsEnabled = !inProgress;
+        ReleaseNotesButton.IsEnabled = !inProgress && _latestRelease is not null;
         CheckUpdatesButton.Content = inProgress ? "Обновляю…" : "Проверить обновления";
         if (!inProgress && _isStandaloneHost && OperatingSystem.IsWindows())
         {

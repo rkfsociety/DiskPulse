@@ -26,6 +26,12 @@ jobs:
           VERSION="$(dotnet msbuild src/DiskPulse.App/DiskPulse.App.csproj -nologo -getProperty:Version | tr -d '[:space:]')"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Validate committed release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/validate-release-notes.ps1 -Product DiskPulse -Version $env:VERSION -SelfTest
+
       - name: Restore PCPulse.Contracts
         run: bash scripts/restore-contracts.sh
 

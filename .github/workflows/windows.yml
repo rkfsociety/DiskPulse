@@ -43,6 +43,12 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      - name: Validate committed release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/validate-release-notes.ps1 -Product DiskPulse -Version $env:VERSION -SelfTest
+
       - name: Restore PCPulse.Contracts
         shell: pwsh
         run: ./scripts/restore-contracts.ps1

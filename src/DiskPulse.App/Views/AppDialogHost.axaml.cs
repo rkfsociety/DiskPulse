@@ -47,6 +47,7 @@ public partial class AppDialogHost : UserControl, IPulseDialogService
 
         TitleText.Text = title;
         MessageText.Text = message;
+        MessageScroller.Offset = default;
         ConfirmButton.Content = confirmText;
         ConfirmButton.Background = Brush.Parse(isDestructive ? "#DC2626" : "#7C6BFF");
 

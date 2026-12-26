@@ -46,6 +46,12 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      - name: Validate committed release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/validate-release-notes.ps1 -Product DiskPulse -Version $env:VERSION -SelfTest
+
       - name: Restore PCPulse.Contracts
         shell: pwsh
         run: ./scripts/restore-contracts.ps1
@@ -150,6 +156,12 @@ jobs:
           VERSION="$(dotnet msbuild src/DiskPulse.App/DiskPulse.App.csproj -nologo -getProperty:Version | tr -d '[:space:]')"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Validate committed release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/validate-release-notes.ps1 -Product DiskPulse -Version $env:VERSION -SelfTest
+
       - name: Restore PCPulse.Contracts
         run: bash scripts/restore-contracts.sh
 
@@ -198,6 +210,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Validate release notes before publication
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build-windows.outputs.version }}
+        run: ./scripts/validate-release-notes.ps1 -Product DiskPulse -Version $env:VERSION
+
       - name: Wait for Windows and Linux CI
         shell: pwsh
         env:
@@ -215,7 +233,7 @@ jobs:
           name: release-files-linux
           path: release-files
 
-      - name: Create or update release and remove older versions
+      - name: Publish release with committed Russian notes
         uses: actions/github-script@v9
         env:
           VERSION: ${{ needs.build-windows.outputs.version }}
@@ -242,6 +260,8 @@ jobs:
               throw new Error(`Invalid project version: ${version}`);
             }
             const tagName = `v${version}`;
+            const releaseBody = await fs.readFile(`release-notes/${version}.md`, { encoding: "utf8" });
+            const normalizeBody = value => typeof value === "string" ? value.replace(/\r\n/g, "\n").trimEnd() : null;
             const [refs, releases] = await Promise.all([
               github.paginate(github.rest.git.listMatchingRefs, { owner, repo, ref: 'tags/v' }),
               github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 })
@@ -263,6 +283,9 @@ jobs:
 
             let release = releases.find(item => item.tag_name === tagName);
             let createdRelease = false;
+            if (release && normalizeBody(release.body) !== normalizeBody(releaseBody)) {
+              throw new Error("Existing release description differs from committed notes. A published version is not silently rewritten.");
+            }
             if (!release) {
               const response = await github.rest.repos.createRelease({
                 owner,
@@ -270,7 +293,7 @@ jobs:
                 tag_name: tagName,
                 target_commitish: context.sha,
                 name: tagName,
-                generate_release_notes: true,
+                body: releaseBody,
                 draft: false,
                 prerelease: false
               });
@@ -341,4 +364,9 @@ jobs:
               throw error;
             }
 
-            core.notice("Previous releases and tags are preserved.");
+            const published = await github.rest.repos.getRelease({ owner, repo, release_id: release.id });
+            if (published.data.tag_name !== tagName || published.data.draft !== false || published.data.prerelease !== false ||
+                normalizeBody(published.data.body) !== normalizeBody(releaseBody)) {
+              throw new Error("Published release description differs from committed notes.");
+            }
+            core.notice("Release description verified against committed notes. Previous releases and tags are preserved.");

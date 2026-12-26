@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -62,7 +63,18 @@ public sealed record CleanerRelease(
     UpdateAsset? Installer = null,
     UpdateAsset? InstallerChecksum = null,
     UpdateAsset? Portable = null,
-    UpdateAsset? PortableChecksum = null);
+    UpdateAsset? PortableChecksum = null,
+    string? Notes = null)
+{
+    // Показываем те же заголовки и пункты обычным текстом: не исполняем
+    // Markdown/HTML и не открываем адреса, полученные из описания релиза.
+    public string ReleaseNotesText => Notes is null
+        ? "Описание изменений в новом формате недоступно. Его можно проверить на странице релиза."
+        : string.Join("\n", Notes.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Select(line =>
+            line.StartsWith("## ", StringComparison.Ordinal) ? line[3..] :
+            line.StartsWith("# ", StringComparison.Ordinal) ? line[2..] :
+            line.StartsWith("- ", StringComparison.Ordinal) ? "• " + line[2..] : line));
+}
 
 public sealed class UpdateException : Exception
 {
@@ -147,7 +159,7 @@ public sealed class UpdateService
             var installerChecksum = FindAsset(assets, InstallerChecksumAssetName, required: false);
             return new CleanerRelease(version, tagName!, executable, checksum, installer, installerChecksum,
                 FindAsset(assets, "DiskPulse-win-x64.zip", required: false),
-                FindAsset(assets, "DiskPulse-win-x64.zip.sha256", required: false));
+                FindAsset(assets, "DiskPulse-win-x64.zip.sha256", required: false), ReadNotes(root, version));
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -157,6 +169,26 @@ public sealed class UpdateService
         {
             throw new UpdateException("Не удалось подключиться к GitHub. Проверьте подключение к интернету.", exception);
         }
+    }
+
+    private static string? ReadNotes(JsonElement root, CleanerVersion version)
+    {
+        if (!root.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.String)
+            return null;
+        string? notes = body.GetString();
+        if (string.IsNullOrWhiteSpace(notes) || Encoding.UTF8.GetByteCount(notes) > 16384)
+            return null;
+        var normalized = notes.Replace("\r\n", "\n", StringComparison.Ordinal);
+        // Старые релизы и неизвестный формат не блокируют проверяемое обновление.
+        string heading = $"# DiskPulse {version.Major}.{version.Minor}.{version.Patch}\n";
+        if (!normalized.StartsWith(heading, StringComparison.Ordinal) ||
+            normalized.Any(c => (char.IsControl(c) && c != '\n') || char.GetUnicodeCategory(c) == UnicodeCategory.Format))
+            return null;
+        var lines = normalized.Split('\n');
+        if (!lines.Any(line => line == "## Что нового" || line == "## Что исправлено") ||
+            !lines.Any(line => line.StartsWith("- ", StringComparison.Ordinal) && line.Length > 7))
+            return null;
+        return notes;
     }
 
     private static bool IsRateLimitResponse(HttpResponseMessage response)
