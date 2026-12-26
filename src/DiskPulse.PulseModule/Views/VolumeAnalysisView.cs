@@ -132,6 +132,22 @@ public sealed class VolumeAnalysisView : UserControl
                     var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
                     return await index.FindVolumeLargestFilesAsync(volume, mount, cancellationToken: ct);
                 }, ct),
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return VolumeFileIndexCategoryResult.Unavailable(folderState.Value);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.FindVolumeCategoriesAsync(volume, mount, cancellationToken: ct);
+                }, ct),
+                (volume, mount, category, offset, pageSize, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null)
+                        return new VolumeFileIndexSearchResult(folderState.Value, null, [], 0);
+                    var index = VolumeFileIndexService.FromDataDirectory(indexDirectory);
+                    return await index.ReadVolumeCategoryAsync(volume, mount, category, maxResults: pageSize, offset: offset, cancellationToken: ct);
+                }, ct),
                 (volume, mount, length, offset, pageSize, ct) => Task.Run(async () =>
                 {
                     var folderState = ExistingIndexDirectory(indexDirectory);
@@ -701,7 +717,7 @@ public sealed class VolumeAnalysisView : UserControl
         _ => L("Дата записи неизвестна", "Modification time unknown")
     };
 
-    private static string CategoryName(VolumeFileClass category) => category switch
+    internal static string CategoryName(VolumeFileClass category) => category switch
     {
         VolumeFileClass.SystemLocation => L("Системные пути по имени", "System paths by name"),
         VolumeFileClass.ApplicationLocation => L("Каталоги программ по имени", "Application paths by name"),

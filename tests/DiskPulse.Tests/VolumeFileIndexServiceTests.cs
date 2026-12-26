@@ -54,6 +54,122 @@ public sealed class VolumeFileIndexServiceTests : IDisposable
         Service.SearchAsync(Entry(), Mount, Inventory, query, maxResults);
 
     [Fact]
+    public async Task CategoriesAreExclusiveByExistingPathClassifierAndPagesHaveExactCounts()
+    {
+        VolumeTraversalEntry[] records =
+        [
+            DirectoryRow("Windows"), FileRow("Windows/steamapps/common/a.jpg", 5),
+            FileRow("Program Files/Steam/steamapps/common/a.jpg", 7),
+            FileRow("projects/.git/photo.jpg", 9), FileRow("projects/.cache/code.cs", 11),
+            FileRow("ProgramData/folder/report.pdf", 13),
+            FileRow("my/Windowsish.txt", 17), FileRow("my/other.pdf", 19),
+            FileRow("my/other2.pdf", 0), FileRow("my/nocode.dat", 23),
+            FileRow("my/other2.pdf", 0), FileRow("my/part.stl", 31)
+        ];
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save(records)).Status);
+        var summary = await Service.FindCategoriesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, summary.Status);
+        Assert.Equal(records.LongCount(r => r.Kind == VolumeTraversalEntryKind.File),
+            summary.Categories.Sum(c => c.ObservedFiles));
+        Assert.Equal(records.Sum(r => r.LogicalBytes ?? 0), summary.Categories.Sum(c => c.LogicalBytesByName));
+        var categories = summary.Categories.ToDictionary(c => c.Class);
+        Assert.Equal(5L, categories[VolumeFileClass.SystemLocation].LogicalBytesByName);
+        Assert.Equal(7L, categories[VolumeFileClass.GameLocation].LogicalBytesByName);
+        Assert.Equal(9L, categories[VolumeFileClass.DevelopmentLocation].LogicalBytesByName);
+        Assert.Equal(11L, categories[VolumeFileClass.CacheLocation].LogicalBytesByName);
+        Assert.Equal(13L, categories[VolumeFileClass.ApplicationLocation].LogicalBytesByName);
+        Assert.Equal(31L, categories[VolumeFileClass.CadModel].LogicalBytesByName);
+        Assert.Equal(4L, categories[VolumeFileClass.Documents].ObservedFiles);
+        Assert.Equal(36L, categories[VolumeFileClass.Documents].LogicalBytesByName);
+        Assert.Equal(4L, categories[VolumeFileClass.Documents].KnownLogicalFiles);
+        Assert.DoesNotContain(VolumeFileClass.Images, categories.Keys);
+        Assert.DoesNotContain(VolumeFileClass.Unknown, categories.Keys);
+
+        var first = await Service.ReadCategoryPageAsync(Entry(), Mount, Inventory, VolumeFileClass.Documents, 2);
+        var next = await Service.ReadCategoryPageAsync(Entry(), Mount, Inventory, VolumeFileClass.Documents, 2, 2);
+        Assert.Equal(summary.Snapshot, first.Snapshot);
+        Assert.Equal(summary.Snapshot, next.Snapshot);
+        Assert.Equal(4L, first.TotalMatches);
+        Assert.True(first.MoreMatches);
+        Assert.Equal(4L, next.TotalMatches);
+        Assert.False(next.MoreMatches);
+        Assert.Equal(new[] { "my/Windowsish.txt", "my/other.pdf" }, first.Matches.Select(r => r.RelativePath));
+        Assert.Equal(new[] { "my/other2.pdf", "my/other2.pdf" }, next.Matches.Select(r => r.RelativePath));
+    }
+
+    [Fact]
+    public async Task CategorySumOverflowSaturatesAndPartialStatusIsPreserved()
+    {
+        var written = await Service.SaveAsync(Entry(), Mount, Inventory, async (consume, token) =>
+        {
+            await consume(FileRow("huge.vhd", long.MaxValue), token);
+            await consume(FileRow("small.vhd", 1), token);
+            return new VolumeTraversalSummary(VolumeTraversalEndReason.Exhausted, 2, 2, 1, long.MaxValue,
+                0, 0, 0, 0, true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        });
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial, written.Status);
+        var result = await Service.FindCategoriesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, result.Status);
+        Assert.False(result.Snapshot!.Complete);
+        var category = Assert.Single(result.Categories);
+        Assert.Equal(VolumeFileClass.VirtualDisk, category.Class);
+        Assert.Equal(2L, category.ObservedFiles);
+        Assert.Equal(2L, category.KnownLogicalFiles);
+        Assert.Equal(long.MaxValue, category.LogicalBytesByName);
+        Assert.True(category.LogicalSizeOverflow);
+    }
+
+    [Fact]
+    public async Task CategoryQueriesRejectInvalidInputAndNeverLeakUnverifiedResults()
+    {
+        await Save([FileRow("synthetic.txt", 42)]);
+        int reads = 0;
+        VolumeInventorySnapshot Replaced(CancellationToken _) =>
+            new(DateTimeOffset.Now, [Entry(++reads == 1 ? VolumeA : VolumeB)], true);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+        {
+            _ = Service.ReadCategoryPageAsync(Entry(), Mount, Replaced, (VolumeFileClass)999);
+        });
+        Assert.Equal(0, reads);
+
+        var changed = await Service.FindCategoriesAsync(Entry(), Mount, Replaced);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, changed.Status);
+        Assert.Null(changed.Snapshot);
+        Assert.Empty(changed.Categories);
+        Assert.Equal(2, reads);
+        reads = 0;
+        var changedPage = await Service.ReadCategoryPageAsync(Entry(), Mount, Replaced, VolumeFileClass.Documents);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, changedPage.Status);
+        Assert.Null(changedPage.Snapshot);
+        Assert.Empty(changedPage.Matches);
+
+        using var cts = new CancellationTokenSource();
+        reads = 0;
+        var cancelled = await Service.FindCategoriesAsync(Entry(), Mount, token =>
+        {
+            if (++reads == 2) cts.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Inventory(token);
+        }, cts.Token);
+        Assert.Equal(VolumeFileIndexStatus.Cancelled, cancelled.Status);
+        Assert.Null(cancelled.Snapshot);
+        Assert.Empty(cancelled.Categories);
+
+        var bytes = File.ReadAllBytes(Primary);
+        bytes[^1] ^= 0xFF;
+        File.WriteAllBytes(Primary, bytes);
+        var corrupt = await Service.FindCategoriesAsync(Entry(), Mount, Inventory);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, corrupt.Status);
+        Assert.Null(corrupt.Snapshot);
+        Assert.Empty(corrupt.Categories);
+        var corruptPage = await Service.ReadCategoryPageAsync(Entry(), Mount, Inventory, VolumeFileClass.Documents);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, corruptPage.Status);
+        Assert.Null(corruptPage.Snapshot);
+        Assert.Empty(corruptPage.Matches);
+        Assert.Equal(0L, corruptPage.TotalMatches);
+    }
+
+    [Fact]
     public async Task LargestFilesKeepsExactTop100AcrossWholeSnapshotWithOrdinalTies()
     {
         var records = Enumerable.Range(0, 900).Select(n => FileRow($"small/{n:D4}.bin", n))

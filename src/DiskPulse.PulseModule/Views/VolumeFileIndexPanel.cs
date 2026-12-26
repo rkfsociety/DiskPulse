@@ -23,10 +23,12 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> _browse;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> _sizeCandidates;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexLargestFilesResult>> _largestFiles;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexCategoryResult>> _categories;
+    private readonly Func<VolumeInventoryEntry, string, VolumeFileClass, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _categoryPage;
     private readonly Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _sameSizePage;
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
-    private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new(), _largest = new();
+    private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new(), _largest = new(), _categoryGroups = new();
     private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox _searchFilter = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox _query = new() { HorizontalAlignment = HorizontalAlignment.Stretch, MaxLength = 256 };
@@ -44,6 +46,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private string _folder = "";
     private bool _browseMode;
     private long? _sameSize;
+    private VolumeFileClass? _category;
     private int _offset;
     private long _total;
     private bool _canOperate, _attached, _disposed;
@@ -60,6 +63,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<VolumeInventoryEntry, string, string, int, int, CancellationToken, Task<VolumeFileIndexBrowseResult>> browse,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexSizeCandidateResult>> sizeCandidates,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexLargestFilesResult>> largestFiles,
+        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexCategoryResult>> categories,
+        Func<VolumeInventoryEntry, string, VolumeFileClass, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> categoryPage,
         Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
         Func<CancellationToken, Task<string>> clear)
     {
@@ -69,6 +74,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _browse = browse;
         _sizeCandidates = sizeCandidates;
         _largestFiles = largestFiles;
+        _categories = categories;
+        _categoryPage = categoryPage;
         _sameSizePage = sameSizePage;
         _clear = clear;
         _preset.ItemsSource = new[]
@@ -83,6 +90,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _browseRoot.Content = L("Папки снимка", "Browse snapshot");
         _candidateGroups.Content = L("Похожие размеры", "Same-size candidates");
         _largest.Content = L("Крупнейшие файлы", "Largest files");
+        _categoryGroups.Content = L("Категории файлов", "File categories");
         _up.Content = L("↑ Уровень выше", "↑ Parent folder");
         _clearIndex.Content = L("Удалить сохранённый снимок", "Clear saved snapshot");
         _cancel.Content = L("Отменить", "Cancel");
@@ -94,7 +102,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Avalonia.Automation.AutomationProperties.SetName(_searchFilter,
             L("Фильтр записей снимка", "Snapshot record filter"));
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest, _categoryGroups })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -108,6 +116,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         queryActions.Children.Add(_find);
         queryActions.Children.Add(_browseRoot);
         queryActions.Children.Add(_largest);
+        queryActions.Children.Add(_categoryGroups);
         queryActions.Children.Add(_candidateGroups);
         queryBar.Children.Add(queryActions);
         _folderNavigation.Children.Add(_folderText);
@@ -152,6 +161,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
         _candidateGroups.Click += (_, _) => _ = ShowSizeCandidatesAsync();
         _largest.Click += (_, _) => _ = ShowLargestFilesAsync();
+        _categoryGroups.Click += (_, _) => _ = ShowCategoriesAsync();
         _up.Click += (_, _) => _ = BrowseAsync(0, ParentFolder(_folder), _descriptor);
         _previous.Click += (_, _) => _ = MovePageAsync(Math.Max(0, _offset - PageSize));
         _next.Click += (_, _) => _ = MovePageAsync(_offset + PageSize);
@@ -162,7 +172,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         {
             // Старые страницы текстового поиска не относятся к новому фильтру.
             // Навигация по папкам и по групповому размеру от фильтра независима.
-            if (_descriptor is not null && !_browseMode && !_sameSize.HasValue &&
+            if (_descriptor is not null && !_browseMode && !_sameSize.HasValue && !_category.HasValue &&
                 CurrentSearchFilter != _lastSearchFilter)
             {
                 ResetResults();
@@ -238,12 +248,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _browseRoot.IsEnabled = CanSelect;
         _candidateGroups.IsEnabled = CanSelect;
         _largest.IsEnabled = CanSelect;
+        _categoryGroups.IsEnabled = CanSelect;
         _up.IsEnabled = CanSelect && _browseMode && _descriptor is not null && _folder.Length > 0;
         _query.IsEnabled = CanSelect;
         _clearIndex.IsEnabled = Ready;
         _cancel.IsEnabled = _active is { IsCancellationRequested: false } && _attached && !_disposed;
         _progress.IsVisible = IsBusy && _attached && !_disposed;
-        bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || (CurrentSearchFilter == _lastSearchFilter && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal)));
+        bool sameQuery = _descriptor is not null && (_browseMode || _sameSize.HasValue || _category.HasValue || (CurrentSearchFilter == _lastSearchFilter && string.Equals(_lastQuery, _query.Text?.Trim() ?? "", StringComparison.Ordinal)));
         _previous.IsEnabled = CanSelect && sameQuery && _offset > 0;
         _next.IsEnabled = CanSelect && sameQuery && (long)_offset + PageSize < _total;
     }
@@ -278,6 +289,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _descriptor = null;
         _browseMode = false;
         _sameSize = null;
+        _category = null;
         _folder = "";
         _folderNavigation.IsVisible = false;
         _folderText.Text = "";
@@ -346,11 +358,87 @@ internal sealed class VolumeFileIndexPanel : UserControl
         finally { End(cts); }
     }
 
-    private Task MovePageAsync(int offset) => _sameSize is long length && _descriptor is { } snapshot
-        ? ReadSameSizeAsync(offset, length, snapshot)
-        : _browseMode
-            ? BrowseAsync(offset, _folder, _descriptor)
-            : SearchAsync(offset, _lastQuery, _lastSearchFilter, _descriptor);
+    private Task MovePageAsync(int offset) =>
+        _category is VolumeFileClass category && _descriptor is { } categorySnapshot
+            ? ReadCategoryAsync(offset, category, categorySnapshot)
+            : _sameSize is long length && _descriptor is { } snapshot
+                ? ReadSameSizeAsync(offset, length, snapshot)
+                : _browseMode
+                    ? BrowseAsync(offset, _folder, _descriptor)
+                    : SearchAsync(offset, _lastQuery, _lastSearchFilter, _descriptor);
+
+    private async Task ShowCategoriesAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и подсчёт категорий…", "Validating snapshot and counting categories…");
+            var result = await _categories(volume, mount, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot) return;
+            _status.Text += " · " + Describe(snapshot);
+            _range.Text = L(
+                $"Все наблюдаемые файловые записи: {result.Categories.Sum(c => c.ObservedFiles):N0}. Один файл-путь — одна категория по имени/пути. Логические размеры; не физические байты и не рекомендации удалить.",
+                $"All observed file records: {result.Categories.Sum(c => c.ObservedFiles):N0}. One file path record per category by name/path. Logical sizes; not physical allocation or deletion advice.");
+            if (!snapshot.Complete)
+                _range.Text += "\n" + L("Неполный снимок: другие файлы могли быть пропущены.", "Partial snapshot: other files may have been missed.");
+            foreach (var category in result.Categories)
+            {
+                string bytes = category.KnownLogicalFiles == 0 ? "—" :
+                    (category.LogicalSizeOverflow ? "≥ " : "") + $"{category.LogicalBytesByName:N0} {L("Б", "B")}";
+                var open = new Button
+                {
+                    Content = Note(VolumeAnalysisView.CategoryName(category.Class) + " · " +
+                        L($"{category.ObservedFiles:N0} записей · {bytes}", $"{category.ObservedFiles:N0} records · {bytes}")),
+                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(6)
+                };
+                open.Classes.Add("secondary-btn");
+                open.Click += (_, _) => _ = ReadCategoryAsync(0, category.Class, snapshot);
+                _rows.Children.Add(open);
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task ReadCategoryAsync(int offset, VolumeFileClass category, VolumeFileIndexDescriptor expected)
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        var cts = Begin();
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка снимка и файлов категории…", "Validating snapshot and category records…");
+            var result = await _categoryPage(volume, mount, category, offset, PageSize, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = StatusText(result.Status);
+            if (result.Snapshot is not { } snapshot || result.Offset != offset) return;
+            if (expected != snapshot)
+            {
+                _status.Text = L("Снимок изменился. Откройте категории заново.", "The snapshot changed. Open the categories again.");
+                return;
+            }
+            _descriptor = snapshot;
+            _category = category;
+            _offset = offset;
+            _total = result.TotalMatches;
+            _status.Text += " · " + Describe(snapshot);
+            long start = result.Matches.Count == 0 ? 0 : (long)offset + 1;
+            long end = result.Matches.Count == 0 ? 0 : (long)offset + result.Matches.Count;
+            _range.Text = VolumeAnalysisView.CategoryName(category) + " · " +
+                L($"Записи {start:N0}–{end:N0} из {_total:N0} · логические размеры", $"Records {start:N0}–{end:N0} of {_total:N0} · logical sizes") +
+                (snapshot.Complete ? "" : L(" · неполный снимок", " · partial snapshot"));
+            foreach (var item in result.Matches) AddIndexRow(item, snapshot);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
 
     private async Task ShowLargestFilesAsync()
     {
