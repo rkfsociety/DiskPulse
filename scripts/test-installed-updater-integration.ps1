@@ -1,4 +1,4 @@
-﻿param([ValidateSet('LegacyUi','Success','RejectHealth')][string]$Scenario = 'Success')
+﻿param([ValidateSet('LegacyUi','Success','RejectHealth','ModernUiSuccess','ModernUiRejectHealth')][string]$Scenario = 'Success')
 $ErrorActionPreference = 'Stop'
 # Реальный legacy UI из A либо внешний helper B из checkout, официальные A/B. Никаких пользовательских ПК,
 # произвольных версий/путей или подменённых API/подтверждений успеха.
@@ -11,12 +11,15 @@ $AppId = 'B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37'
 $SetupName = 'DiskPulse-Setup.exe'
 $Executable = 'DiskPulse.exe'
 $MaxSetupBytes = 536870912L
-$previous = '0.1.35'
-$version = '0.1.36'
+$modernUi = $Scenario -cin @('ModernUiSuccess','ModernUiRejectHealth')
+$rejectHealth = $Scenario -cin @('RejectHealth','ModernUiRejectHealth')
+$previous = if ($modernUi) { '0.1.36' } else { '0.1.35' }
+$version = if ($modernUi) { '0.1.37' } else { '0.1.36' }
 # Пакеты закреплены по тегам/SHA. LegacyUi допускается только если latest всё ещё B.
 $fixtures = @{
     '0.1.35' = @{ hash = 'c7d2b05773cfc24d67b9bcfb539212b2e6e1f529ec89bea24b4d0dca7a39c9f2'; size = 59184694L; sidecarHash = '29ea00965bdcea331bd001b4bac3f971269c9f3f39c009f893a7dbcd05100e6d' }
     '0.1.36' = @{ hash = 'b2e5e6ea382c9bf460906efee2b7c2ff6408c4dcc09feb8bdac1097318d2ea6b'; size = 59201357L; sidecarHash = '2dff857c99a1932f4fd3192d64d25edf0e616b1fc2e8fdb814f25111dc4b638e' }
+    '0.1.37' = @{ hash = 'a43946cc5cd8fb5a0ea013c8c1f7906e427420e767bf2941c06fdddd3a74dd9a'; size = 59208082L; sidecarHash = '4f8f4439c58b0d9b7a5a9746c1993820208255947a4539933d53db8806a35c3d' }
 }
 $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$AppId}_is1"
 $dataProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DiskPulse'
@@ -301,7 +304,61 @@ function Assert-OwnedUpdateDialog($process) {
     Write-OwnedLegacyDialogDiagnostics $process
     throw 'Legacy A не показал подтверждение именно закреплённой версии B; Install не нажата.'
 }
-function Invoke-LegacyUiUpgrade($app) {
+function Assert-ModernUiResult([string]$log, [string]$nonce, [bool]$injected) {
+    Assert-True ($nonce -cmatch '^[a-f0-9]{32}$') 'Не наблюдался nonce реального helper .36.'
+    $cacheHit = $log.IndexOf('Предыдущий установщик проверен из локального кэша.', [StringComparison]::Ordinal)
+    $installed = $log.IndexOf("Регистрация и файл подтверждены: $version.", [StringComparison]::Ordinal)
+    Assert-True ($cacheHit -ge 0 -and $installed -gt $cacheHit -and
+        !$log.Contains('Предыдущий установщик получен из официального релиза и проверен.')) 'Не доказаны cache hit и установка B.'
+    Assert-PreservedData
+    Assert-True (@([IO.Directory]::EnumerateDirectories($cacheRoot, '.stage-*')).Count -eq 0) 'Транзакция осталась неопределённой.'
+    Assert-PinnedPair $previous
+    Assert-True ((Get-Sha256 (Join-Path (Join-Path $cacheRoot $previous) 'receipt.json')) -ceq
+        $seedReceiptHashes[$previous]) 'Пара A изменилась.'
+    if (!$rejectHealth) {
+        $pattern = 'Обновление ' + [regex]::Escape($previous) + ' -> ' + [regex]::Escape($version) +
+            ' завершено, подтверждён новый процесс PID ([1-9][0-9]*)\.'
+        $matchesFound = [regex]::Matches($log, $pattern)
+        $retired = $log.IndexOf("Устаревшая подтверждённая локальная пара 0.1.35 удалена; сохранены $version и $previous.", [StringComparison]::Ordinal)
+        Assert-True ($matchesFound.Count -eq 1 -and $matchesFound[0].Index -gt $installed -and
+            $retired -gt $matchesFound[0].Index) 'Не доказаны commit и строго последующее обслуживание.'
+        Assert-InstalledVersion $version
+        Assert-ExactCacheInventory @($previous,$version)
+        Assert-True (![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt'))) 'Маркер ошибки после успеха.'
+        $childId = [int]$matchesFound[0].Groups[1].Value
+        $child = Get-Process -Id $childId -ErrorAction Stop
+        try {
+            $null = $child.Handle
+            Wait-OwnedWindow $child
+            $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$childId"
+            Assert-True ([string]::Equals($processInfo.ExecutablePath, $targetExe, [StringComparison]::OrdinalIgnoreCase) -and
+                $processInfo.CommandLine -match ('--installed-update-ack\s+"?' + [regex]::Escape($nonce) + '"?(?:\s|$)')) 'PID/nonce реального B не совпали.'
+            Stop-OwnedProcess $child
+        } finally { $child.Dispose() }
+        Write-Host "Встроенный helper .36: реальный .37 подтверждён своим окном/PID/nonce; .35 удалена только после commit."
+    } else {
+        $rejected = $log.IndexOf('Подтверждение запуска не относится к новому процессу.', [StringComparison]::Ordinal)
+        $rolledBack = $log.IndexOf("Старая версия $previous восстановлена; процесс оставался жив 10 секунд (UI ACK недоступен).", [StringComparison]::Ordinal)
+        # В точном helper отказ происходит только в Wait-InstalledHealth после Start-Process B и проверки HasExited.
+        Assert-True ($injected -and $rejected -gt $installed -and $rolledBack -gt $rejected -and
+            !$log.Contains('завершено, подтверждён новый процесс PID ') -and
+            !$log.Contains('Устаревшая подтверждённая локальная пара ')) 'Не доказаны реальный запуск B, отказ ACK и последующий rollback.'
+        Assert-InstalledVersion $previous
+        Assert-ExactCacheInventory @('0.1.35',$previous)
+        Assert-True ((Get-Sha256 (Join-Path (Join-Path $cacheRoot '0.1.35') 'receipt.json')) -ceq
+            $seedReceiptHashes['0.1.35']) 'Старая пара .35 изменилась.'
+        $failure = Join-Path $logs 'failed-update-version.txt'
+        Assert-RegularPath $failure $false
+        Assert-True ([IO.File]::ReadAllText($failure) -ceq $version) 'Нет marker неуспешной версии.'
+        $owned = @(Get-Process -Name DiskPulse -ErrorAction SilentlyContinue | Where-Object {
+            [string]::Equals($_.Path, $targetExe, [StringComparison]::OrdinalIgnoreCase)
+        })
+        Assert-True ($owned.Count -eq 1) 'Нет единственного восстановленного процесса.'
+        try { Wait-OwnedWindow $owned[0]; Stop-OwnedProcess $owned[0] } finally { $owned[0].Dispose() }
+        Write-Host "Встроенный helper .36 отказался от неправильного ACK после запуска .37; .36 восстановлена, обе прежние пары неизменны."
+    }
+}
+function Invoke-OwnedUiUpgrade($app) {
     # Это реальный встроенный helper A. Успех определяется его собственным
     # логом и новым окном/версией; A не обязан создавать ACK или новый кэш B.
     Assert-LatestIsPinnedB
@@ -316,6 +373,8 @@ function Invoke-LegacyUiUpgrade($app) {
     $helperInfo = $null
     $payloadVerified = $false
     $helperProcess = $null
+    $nonce = $null
+    $injected = $false
     try {
         # Наблюдаем реальный дочерний helper A и staging B. Не завершаем
         # приложение вручную: A должен сам выйти после handoff.
@@ -350,22 +409,64 @@ function Invoke-LegacyUiUpgrade($app) {
                     Assert-RegularPath $payload $false
                     Assert-True (([IO.FileInfo]::new($payload)).Length -eq $fixtures[$version].size -and
                         (Get-Sha256 $payload) -ieq $fixtures[$version].hash) 'Встроенный A скачал не те байты B.'
+                    if ($modernUi) {
+                        # Точный извлечённый helper .36: допустимы только BOM и CRLF/LF.
+                        Assert-RegularPath $scriptPath $false
+                        Assert-True (([IO.FileInfo]::new($scriptPath)).Length -le 262144) 'Helper A слишком велик.'
+                        $actualBytes = [IO.File]::ReadAllBytes($scriptPath)
+                        Assert-True ($actualBytes.Length -ge 3 -and $actualBytes[0] -eq 239 -and
+                            $actualBytes[1] -eq 187 -and $actualBytes[2] -eq 191) 'Helper A без BOM.'
+                        $decoder = [Text.UTF8Encoding]::new($false,$true)
+                        $expectedText = $decoder.GetString([IO.File]::ReadAllBytes($helperPath))
+                        if ($expectedText.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $expectedText = $expectedText.Substring(1) }
+                        $expectedText = $expectedText.Replace("`r`n","`n")
+                        $actualText = $decoder.GetString($actualBytes).Substring(1).Replace("`r`n","`n")
+                        Assert-True ($actualText -ceq $expectedText) 'Встроенный helper A не соответствует исходнику .36.'
+                        Write-Host ("Подтверждён извлечённый helper .36 SHA-256: " + (Get-Sha256 $scriptPath))
+                    }
                     $payloadVerified = $true
                     $helperProcess = Get-Process -Id $helperInfo.ProcessId -ErrorAction Stop
                     $null = $helperProcess.Handle
                 }
             }
             if ($helperProcess -and $helperProcess.HasExited) { break }
-            Start-Sleep -Milliseconds 300
+            if ($modernUi -and $helperProcess) {
+                $stages = @([IO.Directory]::EnumerateDirectories($cacheRoot, '.stage-*'))
+                Assert-True ($stages.Count -le 1) 'Неоднозначная транзакция fixture.'
+                if ($stages.Count -eq 1) {
+                    $stage = $stages[0]
+                    $name = [IO.Path]::GetFileName($stage)
+                    Assert-True ($name -cmatch '^\.stage-[a-f0-9]{32}$') 'Некорректный каталог stage.'
+                    $observed = $name.Substring(7)
+                    Assert-True (!$nonce -or $nonce -ceq $observed) 'Транзакция fixture изменилась.'
+                    $nonce = $observed
+                    if ($rejectHealth -and !$injected -and [IO.File]::Exists((Join-Path $stage 'transaction.json'))) {
+                        Open-SafeDirectory $stage $false | Out-Null
+                        # Только намеренно неправильный ACK, CreateNew не заменит настоящее подтверждение.
+                        $stream = [IO.File]::Open((Join-Path $stage 'healthy.json'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                        try {
+                            $bytes = [Text.UTF8Encoding]::new($false).GetBytes('{"schema":1,"fixtureReject":true}')
+                            $stream.Write($bytes, 0, $bytes.Length)
+                            $stream.Flush($true)
+                        } finally { $stream.Dispose() }
+                        $injected = $true
+                    }
+                }
+            }
+            Start-Sleep -Milliseconds $(if ($modernUi) { 50 } else { 300 })
         }
         Assert-True ($payloadVerified -and $helperProcess -and $helperProcess.HasExited -and
-            $helperProcess.ExitCode -eq 0) 'Не доказано успешное завершение реального legacy helper.'
+            $helperProcess.ExitCode -eq $(if ($modernUi -and $rejectHealth) { 1 } else { 0 })) 'Не доказано ожидаемое завершение встроенного helper.'
         Assert-True ($app.HasExited -and $app.ExitCode -eq 0) 'A не завершился естественно после UI handoff.'
         $logPath = Join-Path $logs 'installed-update.log'
         Assert-RegularPath $logPath $false
         Assert-True (([IO.FileInfo]::new($logPath)).Length -le 131072) 'Некорректный объём журнала legacy fixture.'
         $log = [IO.File]::ReadAllText($logPath)
         Write-Host $log
+        if ($modernUi) {
+            Assert-ModernUiResult $log $nonce $injected
+            return
+        }
         Assert-True ($log.Contains('Предыдущий установщик проверен.') -and
             $log.Contains("Регистрация и файл подтверждены: $version.")) 'Нет фактического legacy подтверждения установки B.'
         $pattern = 'Обновление ' + [regex]::Escape($previous) + ' -> ' + [regex]::Escape($version) +
@@ -389,6 +490,7 @@ function Invoke-LegacyUiUpgrade($app) {
 try {
     $old = Get-PinnedSetup $previous
     $new = Get-PinnedSetup $version
+    if ($modernUi) { $older = Get-PinnedSetup '0.1.35' }
     Invoke-OwnedInstaller $old ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $target + '"')
     Assert-InstalledVersion $previous
     $sentinel = Join-Path $target 'installed-helper-fixture-sentinel.txt'
@@ -400,11 +502,26 @@ try {
     $driveRoot = [IO.Path]::GetPathRoot($env:SystemRoot)
     [IO.File]::WriteAllText($settingsPath, (ConvertTo-Json -InputObject @($driveRoot) -Compress), [Text.UTF8Encoding]::new($false))
     $settingsHash = Get-Sha256 $settingsPath
-    if ($Scenario -ceq 'LegacyUi') {
+    if ($modernUi) {
+        # Обе пары получены и проверены до начала UI. Старую .35 не удаляем сами.
+        Open-SafeDirectory $cacheRoot $true | Out-Null
+        foreach ($seed in @(@{ version='0.1.35'; setup=$older }, @{ version=$previous; setup=$old })) {
+            $verified = Join-Path $work ("verified-" + $seed.version + ".exe")
+            $receipt = Save-VerifiedSetup $seed.version $verified $seed.setup
+            Assert-True ($receipt.sha256 -ceq $fixtures[$seed.version].hash) 'Неверный официальный SHA seed.'
+            Write-CachePair (Join-Path $cacheRoot $seed.version) $verified $receipt
+        }
+        Assert-ExactCacheInventory @('0.1.35',$previous)
+        $seedReceiptHashes = @{}
+        foreach ($seedVersion in @('0.1.35',$previous)) {
+            $seedReceiptHashes[$seedVersion] = Get-Sha256 (Join-Path (Join-Path $cacheRoot $seedVersion) 'receipt.json')
+        }
+    }
+    if ($Scenario -ceq 'LegacyUi' -or $modernUi) {
         $app = Start-Process -FilePath $targetExe -PassThru
         try {
             Wait-OwnedWindow $app
-            Invoke-LegacyUiUpgrade $app
+            Invoke-OwnedUiUpgrade $app
         } finally { $app.Dispose() }
         $settled = $true
         return
@@ -513,7 +630,7 @@ try {
     # Не запускаем uninstall при неизвестном состоянии helper/installer.
     # Runner одноразовый; кэш, журнал и fixture на ошибке сохраняются.
     if ($settled) {
-        $expected = if ($Scenario -ceq 'RejectHealth') { $previous } else { $version }
+        $expected = if ($rejectHealth) { $previous } else { $version }
         Assert-InstalledVersion $expected
         $uninstaller = ([string](Get-Registration).UninstallString).Trim('"')
         Invoke-OwnedInstaller $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'

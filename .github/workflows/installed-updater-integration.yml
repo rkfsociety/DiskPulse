@@ -15,6 +15,9 @@ on:
           - Success
           - RejectHealth
           - All
+          - ModernUiSuccess
+          - ModernUiRejectHealth
+          - ModernBoth
 
 permissions:
   contents: read
@@ -30,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.scenario == 'All' && '["LegacyUi","Success","RejectHealth"]' || inputs.scenario == 'Success' && '["Success"]' || inputs.scenario == 'RejectHealth' && '["RejectHealth"]' || inputs.scenario == 'LegacyUi' && '["LegacyUi"]' || '[]') }}
+        scenario: ${{ fromJSON(inputs.scenario == 'All' && '["LegacyUi","Success","RejectHealth"]' || inputs.scenario == 'Success' && '["Success"]' || inputs.scenario == 'RejectHealth' && '["RejectHealth"]' || inputs.scenario == 'LegacyUi' && '["LegacyUi"]' || inputs.scenario == 'ModernUiSuccess' && '["ModernUiSuccess"]' || inputs.scenario == 'ModernUiRejectHealth' && '["ModernUiRejectHealth"]' || inputs.scenario == 'ModernBoth' && '["ModernUiSuccess","ModernUiRejectHealth"]' || '[]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Test real installed updater with pinned published A and B
