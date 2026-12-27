@@ -4,6 +4,17 @@ name: Installed updater integration (published fixtures)
 # Do not create a release/version or reuse an installed user machine.
 on:
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Published fixture scenario (default: legacy UI proof only)"
+        type: choice
+        required: true
+        default: LegacyUi
+        options:
+          - LegacyUi
+          - Success
+          - RejectHealth
+          - All
 
 permissions:
   contents: read
@@ -19,13 +30,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [LegacyUi, Success, RejectHealth]
+        scenario: ${{ fromJSON(inputs.scenario == 'All' && '["LegacyUi","Success","RejectHealth"]' || inputs.scenario == 'Success' && '["Success"]' || inputs.scenario == 'RejectHealth' && '["RejectHealth"]' || inputs.scenario == 'LegacyUi' && '["LegacyUi"]' || '[]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Test real installed updater with pinned published A and B
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          FIXTURE_SCENARIO: ${{ matrix.scenario }}
         run: |
-          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -MTA -ExecutionPolicy Bypass -File ./scripts/test-installed-updater-integration.ps1 -Scenario ${{ matrix.scenario }}
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -MTA -ExecutionPolicy Bypass -File ./scripts/test-installed-updater-integration.ps1 -Scenario $env:FIXTURE_SCENARIO
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

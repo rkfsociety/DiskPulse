@@ -201,9 +201,87 @@ function Invoke-OwnedUiaButton($process, [string]$name, [string]$automationId = 
     }
     throw "Не найдена точная видимая кнопка fixture: $name"
 }
+function Write-OwnedLegacyDialogDiagnostics($process) {
+    # Только окно принадлежащего fixture процесса. Никаких скриншотов,
+    # произвольного текста/путей, значений полей или полного журнала в CI.
+    try {
+        Assert-OwnedProcess $process
+        $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+        Assert-True ($window.Current.ProcessId -eq $process.Id) 'UIA окно другого процесса.'
+        $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+        $queue = [Collections.Generic.Queue[Windows.Automation.AutomationElement]]::new()
+        $queue.Enqueue($window)
+        $knownIds = @('SettingsNavButton','CheckUpdatesButton','UpdateStatusText','TitleText','MessageText','ConfirmButton','CancelButton')
+        $knownNames = @('Настройки','Проверить обновления','Обновляю…','Обновление DiskPulse','Ошибка обновления','Установить','Позже','Закрыть','Понятно')
+        $visited = 0
+        $reported = 0
+        while ($queue.Count -gt 0 -and $visited -lt 128) {
+            $element = $queue.Dequeue()
+            $visited++
+            $state = $element.Current
+            if ($state.ProcessId -ne $process.Id) { continue }
+            $name = [string]$state.Name
+            $id = [string]$state.AutomationId
+            $kind = [string]$state.ControlType.ProgrammaticName
+            if ($kind -notmatch '^ControlType\.[A-Za-z]+$') { $kind = 'other' }
+            $match = [regex]::Match($name, '^Доступна версия (v?[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10})\.')
+            $tag = if ($match.Success) { $match.Groups[1].Value } else { '-' }
+            $idSafe = if ($knownIds -ccontains $id) { $id } else { '-' }
+            $nameSafe = if ($knownNames -ccontains $name) { $name } else { '-' }
+            $confirmText = $name.EndsWith('Скачать, проверить SHA-256 и обновить текущую копию?', [StringComparison]::Ordinal)
+            $status = if ($name.StartsWith('Проверяем последний релиз на GitHub', [StringComparison]::Ordinal)) { 'checking' }
+                elseif ($name.StartsWith('Установлена последняя версия', [StringComparison]::Ordinal)) { 'up-to-date' }
+                elseif ($name.StartsWith('Опубликованных релизов пока нет', [StringComparison]::Ordinal)) { 'no-release' }
+                elseif ($name -match 'Превышен лимит запросов к GitHub API|HTTP 429|HTTP 403') { 'rate-or-access' }
+                elseif ($name -match 'Превышено время ожидания ответа от GitHub|Не удалось подключиться к GitHub') { 'network' }
+                elseif ($name -match 'Некорректный номер версии|должен быть один файл|ведёт не на релиз DiskPulse') { 'metadata' }
+                else { '-' }
+            if ($idSafe -ne '-' -or $nameSafe -ne '-' -or $tag -ne '-' -or $confirmText -or $status -ne '-') {
+                Write-Host ("Legacy UIA owned {0}: id={1}, label={2}, visible={3}, enabled={4}, nameChars={5}, tag={6}, confirmText={7}, status={8}" -f
+                    $kind,$idSafe,$nameSafe,(!$state.IsOffscreen),$state.IsEnabled,$name.Length,$tag,$confirmText,$status)
+                $reported++
+            }
+            $child = $walker.GetFirstChild($element)
+            while ($child -and ($queue.Count + $visited) -lt 128) {
+                $queue.Enqueue($child)
+                $child = $walker.GetNextSibling($child)
+            }
+        }
+        Write-Host ("Legacy UIA owned bounded nodes={0}, useful={1}, truncated={2}" -f $visited,$reported,($queue.Count -gt 0 -or $visited -ge 128))
+    } catch { Write-Host ("Legacy UIA diagnostics unavailable: {0}" -f $_.Exception.GetType().Name) }
+    try {
+        $path = Join-Path $cleanerProfile 'app.log'
+        if (![IO.File]::Exists($path)) { Write-Host 'Legacy app.log absent.'; return }
+        Open-SafeDirectory $cleanerProfile $false | Out-Null
+        Assert-RegularPath $path $false
+        $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        try {
+            $length = $stream.Length
+            $size = [int][Math]::Min(65536L,$length)
+            $null = $stream.Seek(-$size,[IO.SeekOrigin]::End)
+            $bytes = [byte[]]::new($size)
+            $read = 0
+            while ($read -lt $size) {
+                $count = $stream.Read($bytes,$read,$size-$read)
+                if ($count -eq 0) { break }
+                $read += $count
+            }
+        } finally { $stream.Dispose() }
+        $log = [Text.Encoding]::UTF8.GetString($bytes,0,$read)
+        # Только классификация исходного известного лог-сообщения; не печатаем
+        # stack trace, пути, URL или содержимое данных приложения.
+        $updateErrors = [regex]::Matches($log,'Ошибка проверки/установки обновлений').Count
+        $rate = $log -match 'Превышен лимит запросов к GitHub API|Доступ к GitHub API временно ограничен'
+        $network = $log -match 'Превышено время ожидания ответа от GitHub|Не удалось подключиться к GitHub'
+        $metadata = $log -match 'содержит некорректный номер версии|должен быть один файл|ведёт не на релиз DiskPulse'
+        $http = @([regex]::Matches($log,'(?:HTTP |Сервер GitHub вернул ошибку )([1-5][0-9]{2})') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique -First 8)
+        Write-Host ("Legacy app.log sampledBytes={0}, updateErrorCount={1}, rateOrAccess={2}, network={3}, metadata={4}, HTTP={5}" -f
+            $read,$updateErrors,$rate,$network,$metadata,($http -join ','))
+    } catch { Write-Host ("Legacy app.log diagnostics unavailable: {0}" -f $_.Exception.GetType().Name) }
+}
 function Assert-OwnedUpdateDialog($process) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
-    $prefix = "Доступна версия $version."
+    $prefix = "Доступна версия v$version."
     $suffix = 'Скачать, проверить SHA-256 и обновить текущую копию?'
     while ([DateTime]::UtcNow -lt $deadline) {
         Assert-OwnedProcess $process
@@ -220,6 +298,7 @@ function Assert-OwnedUpdateDialog($process) {
         if ($messages.Count -eq 1) { return }
         Start-Sleep -Milliseconds 250
     }
+    Write-OwnedLegacyDialogDiagnostics $process
     throw 'Legacy A не показал подтверждение именно закреплённой версии B; Install не нажата.'
 }
 function Invoke-LegacyUiUpgrade($app) {
