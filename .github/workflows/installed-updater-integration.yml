@@ -1,0 +1,31 @@
+name: Installed updater integration (published fixtures)
+
+# Separate post-publication proof: production helper must validate actual official B.
+# Do not create a release/version or reuse an installed user machine.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diskpulse-installed-updater-integration-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  installed-helper:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [LegacyUi, Success, RejectHealth]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test real installed updater with pinned published A and B
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -MTA -ExecutionPolicy Bypass -File ./scripts/test-installed-updater-integration.ps1 -Scenario ${{ matrix.scenario }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

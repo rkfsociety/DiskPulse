@@ -1,0 +1,445 @@
+﻿param([ValidateSet('LegacyUi','Success','RejectHealth')][string]$Scenario = 'Success')
+$ErrorActionPreference = 'Stop'
+# Реальный legacy UI из A либо внешний helper B из checkout, официальные A/B. Никаких пользовательских ПК,
+# произвольных версий/путей или подменённых API/подтверждений успеха.
+if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
+    $env:GITHUB_REPOSITORY -cne 'rkfsociety/DiskPulse' -or [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+    throw 'Интеграционная проверка разрешена только в выделенном Windows runner DiskPulse.'
+}
+$Product = 'DiskPulse'
+$AppId = 'B8E4C7D2-9A3F-4F5B-8C12-6E4A1D9F0B37'
+$SetupName = 'DiskPulse-Setup.exe'
+$Executable = 'DiskPulse.exe'
+$MaxSetupBytes = 536870912L
+$previous = '0.1.35'
+$version = '0.1.36'
+# Пакеты закреплены по тегам/SHA. LegacyUi допускается только если latest всё ещё B.
+$fixtures = @{
+    '0.1.35' = @{ hash = 'c7d2b05773cfc24d67b9bcfb539212b2e6e1f529ec89bea24b4d0dca7a39c9f2'; size = 59184694L; sidecarHash = '29ea00965bdcea331bd001b4bac3f971269c9f3f39c009f893a7dbcd05100e6d' }
+    '0.1.36' = @{ hash = 'b2e5e6ea382c9bf460906efee2b7c2ff6408c4dcc09feb8bdac1097318d2ea6b'; size = 59201357L; sidecarHash = '2dff857c99a1932f4fd3192d64d25edf0e616b1fc2e8fdb814f25111dc4b638e' }
+}
+$key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$AppId}_is1"
+$dataProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DiskPulse'
+$cleanerProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Cleaner'
+$cacheRoot = Join-Path $dataProfile 'Updates\rollback-v1'
+$logs = Join-Path $dataProfile 'Logs'
+$helperPath = Join-Path $PSScriptRoot 'installed-update.ps1'
+$helperBlob = (& git -C (Split-Path -Parent $PSScriptRoot) rev-parse 'HEAD:scripts/installed-update.ps1')
+if ($LASTEXITCODE -ne 0 -or $helperBlob -cne '9a70b63cb6dd3eab1436431dad825fa5fd69e7df') {
+    throw 'Интеграция закреплена на точном опубликованном helper B.'
+}
+if (Test-Path -LiteralPath $key -ErrorAction Stop) { throw 'Runner уже имеет регистрацию DiskPulse.' }
+if ([IO.Directory]::Exists($dataProfile) -or [IO.File]::Exists($dataProfile)) { throw 'Runner уже имеет профиль DiskPulse.' }
+if ([IO.Directory]::Exists($cleanerProfile) -or [IO.File]::Exists($cleanerProfile)) { throw 'Runner уже имеет профиль Cleaner.' }
+if (@(Get-Process -Name DiskPulse,DiskPulse.Helper -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Runner уже имеет процесс DiskPulse.' }
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($helperPath, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+# Тот же код проверки/публикации пары, что и у helper, без запуска его main.
+foreach ($name in @('Test-AbsoluteWindowsPath','Get-Registration','Get-Sha256','Test-StrictVersion','Assert-RegularPath',
+    'Open-SafeDirectory','Read-BoundedJson','Write-AtomicJson','New-SetupReceipt','Assert-SetupReceipt',
+    'Assert-SetupBytes','Copy-SetupBytes','Read-CachePair','Write-CachePair','Save-VerifiedSetup',
+    'Save-BoundedDownload','Read-ExactCachePair','Assert-NoPortableTransaction','Assert-InstalledFileVersion','Assert-InstalledVersion')) {
+    $function = @($ast.FindAll({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false))
+    if ($function.Count -ne 1) { throw "Нет единственной функции $name." }
+    Invoke-Expression $function[0].Extent.Text
+}
+function Assert-True([bool]$condition, [string]$message) {
+    if (!$condition) { throw $message }
+}
+$runnerRoot = Open-SafeDirectory $env:RUNNER_TEMP $false
+$work = Join-Path $runnerRoot ('diskpulse-installed-helper-' + [Guid]::NewGuid().ToString('N'))
+if ([IO.Directory]::Exists($work) -or [IO.File]::Exists($work)) { throw 'Каталог fixture уже существует.' }
+Open-SafeDirectory $work $true | Out-Null
+$target = Join-Path $work 'Custom install path'
+$targetExe = Join-Path $target $Executable
+$helper = $null
+$settled = $false
+function Get-PinnedSetup([string]$releaseVersion) {
+    $pin = $fixtures[$releaseVersion]
+    if ($null -eq $pin) { throw 'Неизвестная версия fixture.' }
+    $folder = Join-Path $work $releaseVersion
+    Open-SafeDirectory $folder $true | Out-Null
+    $metadata = & gh release view "v$releaseVersion" --repo rkfsociety/DiskPulse --json tagName,isDraft,isPrerelease
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать официальный релиз fixture.' }
+    $release = $metadata | ConvertFrom-Json
+    Assert-True ($release.tagName -ceq "v$releaseVersion" -and $release.isDraft -eq $false -and $release.isPrerelease -eq $false) 'Неверный стабильный релиз.'
+    & gh release download "v$releaseVersion" --repo rkfsociety/DiskPulse --pattern $SetupName --pattern "$SetupName.sha256" --dir $folder | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось скачать официальную пару fixture.' }
+    $file = Join-Path $folder $SetupName
+    $sidecar = Join-Path $folder "$SetupName.sha256"
+    Assert-RegularPath $file $false
+    Assert-RegularPath $sidecar $false
+    Assert-True (([IO.FileInfo]::new($file)).Length -eq $pin.size -and
+        ([IO.FileInfo]::new($sidecar)).Length -eq 64) 'Некорректный размер fixture.'
+    $checksum = [IO.File]::ReadAllText($sidecar, [Text.UTF8Encoding]::new($false, $true))
+    Assert-True ($checksum -cmatch '^[a-f0-9]{64}$' -and
+        $checksum -ceq $pin.hash -and (Get-Sha256 $sidecar) -ieq $pin.sidecarHash -and
+        (Get-Sha256 $file) -ieq $pin.hash) 'SHA fixture не совпадает с закреплённой суммой.'
+    $actualVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+    $expectedVersion = [version]($releaseVersion + '.0')
+    Assert-True ($actualVersion.ProductVersion.Trim() -ceq $releaseVersion -and
+        $actualVersion.FileMajorPart -eq $expectedVersion.Major -and $actualVersion.FileMinorPart -eq $expectedVersion.Minor -and
+        $actualVersion.FileBuildPart -eq $expectedVersion.Build -and $actualVersion.FilePrivatePart -eq $expectedVersion.Revision) 'Версия установщика fixture не совпадает.'
+    return $file
+}
+function Invoke-OwnedInstaller([string]$file, [string]$arguments) {
+    Assert-RegularPath $file $false
+    $process = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+    try {
+        # При timeout не запускаем другой installer: runner завершится изолированно.
+        if (!$process.WaitForExit(180000)) { throw 'Установщик fixture не завершился.' }
+        if ($process.ExitCode -ne 0) { throw "Установщик fixture завершился с кодом $($process.ExitCode)." }
+    } finally { $process.Dispose() }
+}
+function Assert-OwnedProcess($process) {
+    $process.Refresh()
+    Assert-True (!$process.HasExited -and [string]::Equals($process.Path, $targetExe, [StringComparison]::OrdinalIgnoreCase)) 'Процесс не принадлежит точному каталогу fixture.'
+}
+function Wait-OwnedWindow($process) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(35)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Assert-OwnedProcess $process
+        if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
+            Add-Type -AssemblyName UIAutomationClient
+            Add-Type -AssemblyName UIAutomationTypes
+            $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            if ($window.Current.ProcessId -eq $process.Id -and !$window.Current.IsOffscreen) { return }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'У реального DiskPulse не открылось окно.'
+}
+function Stop-OwnedProcess($process) {
+    if ($process.HasExited) { return }
+    Assert-OwnedProcess $process
+    $null = $process.CloseMainWindow()
+    if (!$process.WaitForExit(15000)) {
+        # Только исходный PID и проверенный executable из нашего временного каталога.
+        Assert-OwnedProcess $process
+        $process.Kill()
+        if (!$process.WaitForExit(10000)) { throw 'Процесс fixture не завершился.' }
+    }
+}
+function Assert-PinnedPair([string]$releaseVersion) {
+    $directory = Join-Path $cacheRoot $releaseVersion
+    $receipt = Read-ExactCachePair $directory $releaseVersion
+    Assert-True ($receipt.sha256 -ceq $fixtures[$releaseVersion].hash -and $receipt.byteSize -eq $fixtures[$releaseVersion].size) 'Кэш fixture не соответствует закреплённым байтам.'
+}
+function Assert-ExactCacheInventory([string[]]$expected) {
+    Open-SafeDirectory $cacheRoot $false | Out-Null
+    $entries = @([IO.Directory]::EnumerateFileSystemEntries($cacheRoot))
+    Assert-True ($entries.Count -eq $expected.Count) 'Неверное количество записей кэша.'
+    foreach ($entry in $entries) {
+        $name = [IO.Path]::GetFileName($entry)
+        Assert-True ($expected -ccontains $name) 'В кэше осталась неизвестная запись.'
+        Assert-PinnedPair $name
+    }
+    foreach ($releaseVersion in $expected) {
+        Assert-PinnedPair $releaseVersion
+    }
+}
+function Assert-PreservedData {
+    Assert-True ([IO.File]::ReadAllText($sentinel) -ceq 'preserve') 'Утерян sentinel установки.'
+    Assert-True ([IO.File]::ReadAllText($profileSentinel) -ceq 'preserve-profile') 'Утерян sentinel профиля Cleaner.'
+    Assert-True ((Get-Sha256 $settingsPath) -ieq $settingsHash) 'Изменены сохранённые настройки дисков.'
+}
+function Assert-LatestIsPinnedB {
+    $metadata = & gh release view --repo rkfsociety/DiskPulse --json tagName,isDraft,isPrerelease
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать latest для legacy UI.' }
+    $release = $metadata | ConvertFrom-Json
+    Assert-True ($release.tagName -ceq "v$version" -and $release.isDraft -eq $false -and
+        $release.isPrerelease -eq $false) 'Legacy UI не допускается: latest больше не закреплённый B.'
+    # До согласия сверяем обе текущие метазаписи с неизменяемыми пинами.
+    foreach ($releaseVersion in @($previous,$version)) {
+        $pin = $fixtures[$releaseVersion]
+        $metadata = & gh api "repos/rkfsociety/DiskPulse/releases/tags/v$releaseVersion"
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать точный тег fixture.' }
+        $release = $metadata | ConvertFrom-Json
+        $setup = @($release.assets | Where-Object name -CEQ $SetupName)
+        $sum = @($release.assets | Where-Object name -CEQ "$SetupName.sha256")
+        Assert-True ($release.tag_name -ceq "v$releaseVersion" -and $release.draft -eq $false -and
+            $release.prerelease -eq $false -and $setup.Count -eq 1 -and $sum.Count -eq 1 -and
+            $setup[0].size -eq $pin.size -and $setup[0].digest -ceq ("sha256:" + $pin.hash) -and
+            $sum[0].size -eq 64 -and $sum[0].digest -ceq ("sha256:" + $pin.sidecarHash)) 'Метаданные fixture изменились.'
+    }
+}
+function Invoke-OwnedUiaButton($process, [string]$name, [string]$automationId = '') {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $deadline = [DateTime]::UtcNow.AddSeconds(35)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Assert-OwnedProcess $process
+        $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+        Assert-True ($window.Current.ProcessId -eq $process.Id) 'UIA окно другого процесса.'
+        $condition = [Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+        $buttons = @($window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object {
+            $_.Current.ProcessId -eq $process.Id -and
+            ($_.Current.Name -ceq $name -or ($automationId -and $_.Current.AutomationId -ceq $automationId)) -and
+            $_.Current.IsEnabled
+        })
+        if ($buttons.Count -gt 1) { throw "Неоднозначная кнопка fixture: $name" }
+        if ($buttons.Count -eq 1) {
+            if ($buttons[0].Current.IsOffscreen) {
+                $scrollItem = $null
+                if ($buttons[0].TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scrollItem)) {
+                    $scrollItem.ScrollIntoView()
+                }
+                Start-Sleep -Milliseconds 250
+                continue
+            }
+            $pattern = $null
+            Assert-True ($buttons[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) 'Кнопка не поддерживает UIA Invoke.'
+            $pattern.Invoke()
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Не найдена точная видимая кнопка fixture: $name"
+}
+function Assert-OwnedUpdateDialog($process) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $prefix = "Доступна версия $version."
+    $suffix = 'Скачать, проверить SHA-256 и обновить текущую копию?'
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Assert-OwnedProcess $process
+        $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+        Assert-True ($window.Current.ProcessId -eq $process.Id) 'UIA окно другого процесса.'
+        $condition = [Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
+        $messages = @($window.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object {
+            $_.Current.ProcessId -eq $process.Id -and !$_.Current.IsOffscreen -and
+            $_.Current.Name.StartsWith($prefix, [StringComparison]::Ordinal) -and
+            $_.Current.Name.EndsWith($suffix, [StringComparison]::Ordinal)
+        })
+        if ($messages.Count -gt 1) { throw 'Неоднозначный диалог обновления.' }
+        if ($messages.Count -eq 1) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'Legacy A не показал подтверждение именно закреплённой версии B; Install не нажата.'
+}
+function Invoke-LegacyUiUpgrade($app) {
+    # Это реальный встроенный helper A. Успех определяется его собственным
+    # логом и новым окном/версией; A не обязан создавать ACK или новый кэш B.
+    Assert-LatestIsPinnedB
+    Invoke-OwnedUiaButton $app 'Настройки' 'SettingsNavButton'
+    Invoke-OwnedUiaButton $app 'Проверить обновления' 'CheckUpdatesButton'
+    Assert-OwnedUpdateDialog $app
+    Assert-LatestIsPinnedB
+    # Не нажимаем вообще при другом тексте/версии диалога.
+    Assert-OwnedUpdateDialog $app
+    Invoke-OwnedUiaButton $app 'Установить'
+    $deadline = [DateTime]::UtcNow.AddSeconds(330)
+    $helperInfo = $null
+    $payloadVerified = $false
+    $helperProcess = $null
+    try {
+        # Наблюдаем реальный дочерний helper A и staging B. Не завершаем
+        # приложение вручную: A должен сам выйти после handoff.
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (!$helperInfo) {
+                $candidates = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
+                    $_.ParentProcessId -eq $app.Id -and
+                    [string]::Equals($_.ExecutablePath, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), [StringComparison]::OrdinalIgnoreCase) -and
+                    $_.CommandLine -match ('(?:^|\s)-ParentId\s+"?' + $app.Id + '"?(?:\s|$)') -and
+                    $_.CommandLine -match ('(?:^|\s)-Version\s+"?' + [regex]::Escape($version) + '"?(?:\s|$)') -and
+                    $_.CommandLine -match '(?:^|\s)-Product\s+"?DiskPulse"?(?:\s|$)' -and
+                    $_.CommandLine -match '(?:^|\s)-SetupName\s+"?DiskPulse-Setup\.exe"?(?:\s|$)' -and
+                    $_.CommandLine -match '(?:^|\s)-Executable\s+"?DiskPulse\.exe"?(?:\s|$)' -and
+                    $_.CommandLine -match ('(?:^|\s)-AppId\s+"?' + [regex]::Escape($AppId) + '"?(?:\s|$)') -and
+                    $_.CommandLine -match ('(?:^|\s)-TargetDirectory\s+"' + [regex]::Escape($target) + '\\{0,2}"(?:\s|$)')
+                })
+                if ($candidates.Count -gt 1) { throw 'Неоднозначный legacy helper fixture.' }
+                if ($candidates.Count -eq 1) {
+                    $helperInfo = $candidates[0]
+                    $match = [regex]::Match($helperInfo.CommandLine, '(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))')
+                    Assert-True ($match.Success) 'Нет пути встроенного legacy helper.'
+                    $scriptPath = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+                    $stagePath = [IO.Path]::GetDirectoryName($scriptPath)
+                    Assert-True ([IO.Path]::GetFileName($scriptPath) -ceq 'installed-update.ps1' -and
+                        [IO.Path]::GetFileName($stagePath) -cmatch '^DiskPulse-updater-[a-f0-9]{32}$' -and
+                        [string]::Equals([IO.Path]::GetDirectoryName($stagePath), [IO.Path]::GetTempPath().TrimEnd('\'),
+                            [StringComparison]::OrdinalIgnoreCase)) 'Legacy helper не из точного временного staging A.'
+                    Open-SafeDirectory $stagePath $false | Out-Null
+                    $payload = Join-Path $stagePath $SetupName
+                    Assert-True ($helperInfo.CommandLine -match ('(?:^|\s)-SetupPath\s+(?:"' +
+                        [regex]::Escape($payload) + '"|' + [regex]::Escape($payload) + ')(?:\s|$)')) 'Legacy helper получил другой SetupPath.'
+                    Assert-RegularPath $payload $false
+                    Assert-True (([IO.FileInfo]::new($payload)).Length -eq $fixtures[$version].size -and
+                        (Get-Sha256 $payload) -ieq $fixtures[$version].hash) 'Встроенный A скачал не те байты B.'
+                    $payloadVerified = $true
+                    $helperProcess = Get-Process -Id $helperInfo.ProcessId -ErrorAction Stop
+                    $null = $helperProcess.Handle
+                }
+            }
+            if ($helperProcess -and $helperProcess.HasExited) { break }
+            Start-Sleep -Milliseconds 300
+        }
+        Assert-True ($payloadVerified -and $helperProcess -and $helperProcess.HasExited -and
+            $helperProcess.ExitCode -eq 0) 'Не доказано успешное завершение реального legacy helper.'
+        Assert-True ($app.HasExited -and $app.ExitCode -eq 0) 'A не завершился естественно после UI handoff.'
+        $logPath = Join-Path $logs 'installed-update.log'
+        Assert-RegularPath $logPath $false
+        Assert-True (([IO.FileInfo]::new($logPath)).Length -le 131072) 'Некорректный объём журнала legacy fixture.'
+        $log = [IO.File]::ReadAllText($logPath)
+        Write-Host $log
+        Assert-True ($log.Contains('Предыдущий установщик проверен.') -and
+            $log.Contains("Регистрация и файл подтверждены: $version.")) 'Нет фактического legacy подтверждения установки B.'
+        $pattern = 'Обновление ' + [regex]::Escape($previous) + ' -> ' + [regex]::Escape($version) +
+            ' завершено, новый процесс PID ([1-9][0-9]*)\.'
+        $found = [regex]::Matches($log, $pattern)
+        Assert-True ($found.Count -eq 1) 'Нет единственного PID legacy запуска B.'
+        Assert-InstalledVersion $version
+        $newApp = Get-Process -Id ([int]$found[0].Groups[1].Value) -ErrorAction Stop
+        try {
+            Wait-OwnedWindow $newApp
+            Assert-PreservedData
+            Assert-True (![IO.Directory]::Exists($cacheRoot)) 'Legacy helper неожиданно создал новый rollback-кэш.'
+            Assert-True (![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt'))) 'Legacy helper оставил marker ошибки.'
+            Stop-OwnedProcess $newApp
+        } finally { $newApp.Dispose() }
+        Write-Host "Реальный legacy UI A $previous -> B $version: A сам завершился, staging SHA, Inno, PID/окно B и данные подтверждены. Новый ACK и кэш не ожидаются."
+    } finally {
+        if ($helperProcess) { $helperProcess.Dispose() }
+    }
+}
+try {
+    $old = Get-PinnedSetup $previous
+    $new = Get-PinnedSetup $version
+    Invoke-OwnedInstaller $old ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $target + '"')
+    Assert-InstalledVersion $previous
+    $sentinel = Join-Path $target 'installed-helper-fixture-sentinel.txt'
+    [IO.File]::WriteAllText($sentinel, 'preserve')
+    Open-SafeDirectory $cleanerProfile $true | Out-Null
+    $profileSentinel = Join-Path $cleanerProfile 'installed-helper-fixture-sentinel.txt'
+    [IO.File]::WriteAllText($profileSentinel, 'preserve-profile')
+    $settingsPath = Join-Path $cleanerProfile 'settings.json'
+    $driveRoot = [IO.Path]::GetPathRoot($env:SystemRoot)
+    [IO.File]::WriteAllText($settingsPath, (ConvertTo-Json -InputObject @($driveRoot) -Compress), [Text.UTF8Encoding]::new($false))
+    $settingsHash = Get-Sha256 $settingsPath
+    if ($Scenario -ceq 'LegacyUi') {
+        $app = Start-Process -FilePath $targetExe -PassThru
+        try {
+            Wait-OwnedWindow $app
+            Invoke-LegacyUiUpgrade $app
+        } finally { $app.Dispose() }
+        $settled = $true
+        return
+    }
+    # A получен и проверен до начала обновления. Во время helper используется
+    # локальная пара, а не скачивание старого релиза.
+    Open-SafeDirectory $cacheRoot $true | Out-Null
+    $verifiedOld = Join-Path $work 'verified-previous.exe'
+    $oldReceipt = Save-VerifiedSetup $previous $verifiedOld $old
+    Assert-True ($oldReceipt.sha256 -ceq $fixtures[$previous].hash) 'Официальный API A не соответствует закреплённому SHA.'
+    Write-CachePair (Join-Path $cacheRoot $previous) $verifiedOld $oldReceipt
+    Assert-ExactCacheInventory @($previous)
+    $app = Start-Process -FilePath $targetExe -PassThru
+    try {
+        Wait-OwnedWindow $app
+        $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $helperPath + '"' +
+            ' -Product DiskPulse -AppId ' + $AppId + ' -SetupName ' + $SetupName + ' -Executable ' + $Executable +
+            ' -Version ' + $version + ' -ParentId ' + $app.Id + ' -TargetDirectory "' + $target + '" -SetupPath "' + $new + '"'
+        $helper = Start-Process -FilePath $powershell -ArgumentList $arguments -PassThru
+        Stop-OwnedProcess $app
+    } finally { $app.Dispose() }
+    $nonce = $null
+    $injected = $false
+    $deadline = [DateTime]::UtcNow.AddSeconds(300)
+    while (!$helper.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+        # Только один stage из свежего cacheRoot. Не удерживать transaction.json:
+        # открытый дескриптор мог бы помешать атомарной замене фаз helper.
+        $stages = @([IO.Directory]::EnumerateDirectories($cacheRoot, '.stage-*'))
+        if ($stages.Count -gt 1) { throw 'В fixture более одной транзакции.' }
+        if ($stages.Count -eq 1) {
+            $stage = $stages[0]
+            $name = [IO.Path]::GetFileName($stage)
+            if ($name -cmatch '^\.stage-([a-f0-9]{32})$') {
+                $observed = $Matches[1]
+                if ($nonce -and $nonce -cne $observed) { throw 'Транзакция fixture изменилась.' }
+                $nonce = $observed
+                if ($Scenario -ceq 'RejectHealth' -and !$injected -and
+                    [IO.File]::Exists((Join-Path $stage 'transaction.json'))) {
+                    # Не подделываем успех: намеренно неверный ACK до запуска UI.
+                    # CreateNew не может перезаписать настоящее подтверждение.
+                    Open-SafeDirectory $stage $false | Out-Null
+                    $bad = Join-Path $stage 'healthy.json'
+                    $stream = [IO.File]::Open($bad, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try {
+                        $bytes = [Text.UTF8Encoding]::new($false).GetBytes('{"schema":1,"fixtureReject":true}')
+                        $stream.Write($bytes, 0, $bytes.Length)
+                        $stream.Flush($true)
+                    } finally { $stream.Dispose() }
+                    $injected = $true
+                }
+            } else { throw 'Некорректный каталог stage.' }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    Assert-True ($helper.HasExited) 'Helper fixture превысил ограниченное ожидание; состояние оставлено для runner.'
+    $logPath = Join-Path $logs 'installed-update.log'
+    Assert-RegularPath $logPath $false
+    Assert-True (([IO.FileInfo]::new($logPath)).Length -le 131072) 'Некорректный объём журнала fixture.'
+    $log = [IO.File]::ReadAllText($logPath)
+    Write-Host $log
+    Assert-True ($nonce -cmatch '^[a-f0-9]{32}$') 'Не наблюдался nonce реальной транзакции.'
+    Assert-True ($log.Contains('Предыдущий установщик проверен из локального кэша.') -and
+        !$log.Contains('Предыдущий установщик получен из официального релиза и проверен.')) 'Helper использовал legacy fallback вместо кэша.'
+    Assert-PinnedPair $previous
+    Assert-True ($log.Contains("Регистрация и файл подтверждены: $version.")) 'Не подтверждена реальная установка B.'
+    Assert-PreservedData
+    Assert-True (@([IO.Directory]::EnumerateDirectories($cacheRoot, '.stage-*')).Count -eq 0) 'Транзакция не завершена штатно.'
+    if ($Scenario -ceq 'Success') {
+        Assert-True ($helper.ExitCode -eq 0) 'Helper не завершил обновление.'
+        Assert-InstalledVersion $version
+        Assert-PinnedPair $version
+        $pattern = 'Обновление ' + [regex]::Escape($previous) + ' -> ' + [regex]::Escape($version) + ' завершено, подтверждён новый процесс PID ([1-9][0-9]*)\.'
+        $matchesFound = [regex]::Matches($log, $pattern)
+        Assert-True ($matchesFound.Count -eq 1) 'Нет единственного подтверждения реального UI.'
+        $childId = [int]$matchesFound[0].Groups[1].Value
+        $child = Get-Process -Id $childId -ErrorAction Stop
+        try {
+            Wait-OwnedWindow $child
+            $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$childId"
+            Assert-True ([string]::Equals($processInfo.ExecutablePath, $targetExe, [StringComparison]::OrdinalIgnoreCase) -and
+                $processInfo.CommandLine -match ('--installed-update-ack\s+"?' + [regex]::Escape($nonce) + '"?(?:\s|$)')) 'PID/nonce реального процесса не совпали.'
+            Assert-True (![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt'))) 'Неверный marker после успеха.'
+            Stop-OwnedProcess $child
+        } finally { $child.Dispose() }
+        Assert-ExactCacheInventory @($previous,$version)
+        Write-Host "Реальный helper A $previous -> B $version подтвердил окно, PID, nonce, регистрацию и cache hit."
+    } else {
+        Assert-True ($injected -and $helper.ExitCode -eq 1 -and $log.Contains('Подтверждение запуска не относится к новому процессу.')) 'Fixture не доказал отказ health после установки.'
+        Assert-InstalledVersion $previous
+        Assert-True (![IO.Directory]::Exists((Join-Path $cacheRoot $version)) -and
+            $log.Contains("Старая версия $previous восстановлена; процесс оставался жив 10 секунд (UI ACK недоступен).")) 'Неверный ACK не вызвал подтверждённый rollback.'
+        $failure = Join-Path $logs 'failed-update-version.txt'
+        Assert-RegularPath $failure $false
+        Assert-True ([IO.File]::ReadAllText($failure) -ceq $version) 'Нет marker неуспешной версии.'
+        $owned = @(Get-Process -Name DiskPulse -ErrorAction SilentlyContinue | Where-Object {
+            [string]::Equals($_.Path, $targetExe, [StringComparison]::OrdinalIgnoreCase)
+        })
+        Assert-True ($owned.Count -eq 1) 'Нет единственного восстановленного процесса.'
+        try { Wait-OwnedWindow $owned[0]; Stop-OwnedProcess $owned[0] } finally { $owned[0].Dispose() }
+        Assert-ExactCacheInventory @($previous)
+        Write-Host "Реальный helper отклонил неверный ACK и восстановил A $previous из проверенного кэша."
+    }
+    $settled = $true
+} finally {
+    # Не запускаем uninstall при неизвестном состоянии helper/installer.
+    # Runner одноразовый; кэш, журнал и fixture на ошибке сохраняются.
+    if ($settled) {
+        $expected = if ($Scenario -ceq 'RejectHealth') { $previous } else { $version }
+        Assert-InstalledVersion $expected
+        $uninstaller = ([string](Get-Registration).UninstallString).Trim('"')
+        Invoke-OwnedInstaller $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+        Assert-True (!(Test-Path -LiteralPath $key)) 'Uninstall нарушил контракт fixture.'
+        Assert-PreservedData
+    }
+    if ($helper) { $helper.Dispose() }
+}
