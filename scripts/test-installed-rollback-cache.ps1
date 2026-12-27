@@ -226,7 +226,7 @@ try {
     Assert-CommittedFixturePreserved
     foreach ($case in @(
         @{ name = 'schema'; value = '1' },
-        @{ name = 'product'; value = 'DiskPulse' },
+        @{ name = 'product'; value = 'PCPulse' },
         @{ name = 'appId'; value = 'wrong' },
         @{ name = 'setupName'; value = 'else.exe' },
         @{ name = 'phase'; value = 'rolled_back' },
