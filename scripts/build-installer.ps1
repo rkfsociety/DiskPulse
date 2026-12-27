@@ -34,6 +34,8 @@ if (!(Test-Path -LiteralPath $publishedHelper -PathType Leaf)) {
     throw "Не найден опубликованный файл $publishedHelper. Запустите scripts\publish-windows.ps1."
 }
 
+& (Join-Path $PSScriptRoot "assert-windows-package-version.ps1") -Directory $publishDir
+
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
 if (-not $iscc) {
     $candidates = @(

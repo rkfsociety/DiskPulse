@@ -30,6 +30,13 @@ public partial class MainWindow : Window
             await _module.InitializeAsync(_hostContext);
             ModuleHost.Content = _module.CreateView();
             UpdateInstallerService.ConfirmStartup(Environment.GetCommandLineArgs());
+            // Installed Inno ACK is separate from the portable lifecycle, and
+            // only the real standalone window with an initialized module can emit it.
+            if (!_isDisposing && IsVisible && WindowState != WindowState.Minimized)
+            {
+                try { PulseInstallation.InstalledUpdate.ConfirmInstalledStartup(Environment.GetCommandLineArgs()); }
+                catch (Exception ex) { AppLogService.Write("Не удалось подтвердить запуск установленного DiskPulse.", ex); }
+            }
 
             var installerService = new UpdateInstallerService();
             installerService.CleanupStaleUpdates();

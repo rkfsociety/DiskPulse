@@ -29,6 +29,8 @@ foreach ($project in @($appProject, $helperProject)) {
     }
 }
 
+& (Join-Path $PSScriptRoot "assert-windows-package-version.ps1") -Directory $outputPath
+
 Get-ChildItem -LiteralPath $outputPath -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Host "Published: $outputPath\DiskPulse.exe and $outputPath\DiskPulse.Helper.exe"

@@ -23,6 +23,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test installed rollback cache (Windows PowerShell 5.1)
+        shell: powershell
+        run: ./scripts/test-installed-rollback-cache.ps1
+      - name: Test installed rollback cache (PowerShell 7)
+        shell: pwsh
+        run: ./scripts/test-installed-rollback-cache.ps1
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
