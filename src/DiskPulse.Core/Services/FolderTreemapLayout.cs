@@ -86,6 +86,77 @@ public static class FolderTreemapLayout
     }
 
     /// <summary>
+    /// Map only the direct folder records on one already verified browse page.
+    /// No filesystem access, extra query or inference about folders on other pages.
+    /// </summary>
+    public static FolderTreemapProjection ProjectBrowsePage(VolumeFileIndexBrowseResult? page)
+    {
+        if (page is null ||
+            page.Status is not (VolumeFileIndexStatus.AvailableComplete or VolumeFileIndexStatus.AvailablePartial) ||
+            page.Snapshot is not { } snapshot || page.CanonicalFolderPath is not { } parent ||
+            page.Entries.Count > VolumeFileIndexService.MaxSearchResults ||
+            page.ChildFolders.Count > VolumeFileIndexService.MaxSearchResults)
+            return new([], 0, 0, 0, 0, 0, 0, false, null, false);
+
+        var folders = page.Entries.Where(item => item.Kind == VolumeTraversalEntryKind.Directory).ToArray();
+        // Windows case collisions are ambiguous even when a spelling happens to
+        // match a summary; only exact, unique page entries may yield a tile.
+        var duplicatePaths = page.Entries.GroupBy(item => item.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var summaries = page.ChildFolders.ToLookup(item => item.RelativePath, StringComparer.OrdinalIgnoreCase);
+        string prefix = parent.Length == 0 ? "" : parent + "/";
+        var entries = new List<FolderTreemapEntry>(folders.Length);
+        int unknown = 0, zero = 0, invalid = 0;
+        foreach (var folder in folders)
+        {
+            string path = folder.RelativePath;
+            if (string.IsNullOrEmpty(path) || path.Any(char.IsControl) || path.Contains('\\') || duplicatePaths.Contains(path) ||
+                !path.StartsWith(prefix, StringComparison.Ordinal) || path.Length <= prefix.Length ||
+                path[prefix.Length..].Contains('/') || path[prefix.Length..] is "." or "..")
+            {
+                invalid++;
+                continue;
+            }
+
+            var matches = summaries[path].ToArray();
+            if (matches.Length > 1 || (matches.Length == 1 && matches[0].Ambiguous))
+            {
+                invalid++;
+                continue;
+            }
+            if (matches.Length == 0 || !string.Equals(matches[0].RelativePath, path, StringComparison.Ordinal) ||
+                matches[0].LogicalBytesByName is not long bytes ||
+                matches[0].ObservedFiles is not long files ||
+                matches[0].ObservedDirectories is not long directories)
+            {
+                // A null summary may mean unknown length OR overflow. Do not invent which.
+                unknown++;
+                continue;
+            }
+            if (bytes < 0 || files < 0 || directories < 0 || (files == 0 && bytes > 0))
+            {
+                invalid++;
+                continue;
+            }
+            if (bytes == 0) { zero++; continue; }
+            entries.Add(new(path, bytes));
+        }
+
+        var sorted = entries.OrderByDescending(item => item.LogicalBytes)
+            .ThenBy(item => item.RelativePath, StringComparer.Ordinal)
+            .Take(MaximumDisplayedFolders).ToArray();
+        int beyondLimit = entries.Count - sorted.Length;
+        bool aggregateOverflow = !TrySum(sorted, out _);
+        if (aggregateOverflow) sorted = [];
+        // The coverage denominator is only the known positive weights among
+        // folders on this page, never all descendants, files, or volume capacity.
+        long? observed = !aggregateOverflow && TrySum(entries, out long total) ? total : null;
+        return new(sorted, folders.Length, unknown, 0, zero, invalid, beyondLimit,
+            aggregateOverflow, observed,
+            !snapshot.Complete || page.Status == VolumeFileIndexStatus.AvailablePartial);
+    }
+
+    /// <summary>
     /// Rectangles preserve logical proportions within floating point precision.
     /// Sub-pixel or tiny rectangles are not stretched to a minimum fake size:
     /// their allocated area is left blank and the folder remains selectable by the picker.

@@ -140,4 +140,89 @@ public sealed class FolderTreemapLayoutTests
         Assert.Equal(0, map.DisplayedLogicalBytes);
         Assert.Null(map.ObservedKnownCoveragePercent);
     }
+
+    private static VolumeFileIndexBrowseResult Browse(IReadOnlyList<VolumeFileIndexEntry> entries,
+        IReadOnlyList<VolumeFileIndexChildFolderSummary> summaries, bool partial = false,
+        string folder = "parent") => new(
+            partial ? VolumeFileIndexStatus.AvailablePartial : VolumeFileIndexStatus.AvailableComplete,
+            new VolumeFileIndexDescriptor("test", 100, partial ? VolumeTraversalEndReason.EntryLimit :
+                VolumeTraversalEndReason.Exhausted, !partial, DateTimeOffset.UnixEpoch),
+            folder, entries, entries.Count + 20, 0, null, null, null)
+        { ChildFolders = summaries };
+
+    private static VolumeFileIndexEntry Dir(string name) =>
+        new(name, VolumeTraversalEntryKind.Directory, null);
+    private static VolumeFileIndexChildFolderSummary Child(string name, long? bytes,
+        bool ambiguous = false, long? files = 1) => new(name, ambiguous, files, 0, bytes);
+
+    [Fact]
+    public void BrowsePage_OnlyExactObservedFolderSummariesAndKnownPageCoverage()
+    {
+        var page = Browse(
+        [
+            Dir("parent/good"), Dir("parent/zero"), Dir("parent/unknown"), Dir("parent/ambiguous"),
+            Dir("other/not-child"), Dir("parent/case"), Dir("parent/CASE"), Dir("parent/missing"),
+            new("parent/file", VolumeTraversalEntryKind.File, 500)
+        ],
+        [
+            Child("parent/good", 400), Child("parent/zero", 0), Child("parent/unknown", null),
+            Child("parent/ambiguous", null, true), Child("other/not-child", 999),
+            Child("parent/case", 50), Child("parent/CASE", 50), Child("parent/file", 500),
+            Child("parent/not-on-page", 999)
+        ], partial: true);
+        var map = FolderTreemapLayout.ProjectBrowsePage(page);
+        Assert.Equal("parent/good", Assert.Single(map.Entries).RelativePath);
+        Assert.Equal(8, map.SourceCount);
+        Assert.Equal(2, map.UnknownCount);
+        Assert.Equal(4, map.InvalidCount);
+        Assert.Equal(1, map.ZeroCount);
+        Assert.Equal(400, map.ObservedKnownLogicalBytes);
+        Assert.True(map.PartialScan);
+        Assert.Equal(100d, FolderTreemapLayout.Arrange(map, 500, 200).ObservedKnownCoveragePercent);
+    }
+
+    [Fact]
+    public void BrowsePage_BoundedTopAndDenominatorOfThisPageOnly()
+    {
+        var children = Enumerable.Range(0, 40).Select(i => $"parent/f{i:D2}").ToArray();
+        var page = Browse(children.Reverse().Select(Dir).ToArray(),
+            children.Select(name => Child(name, 10)).ToArray());
+        var map = FolderTreemapLayout.ProjectBrowsePage(page);
+        Assert.Equal(32, map.Entries.Count);
+        Assert.Equal(8, map.BeyondDisplayLimitCount);
+        Assert.Equal("parent/f00", map.Entries[0].RelativePath);
+        Assert.Equal(400, map.ObservedKnownLogicalBytes);
+        Assert.Equal(40, map.SourceCount);
+        Assert.False(map.PartialScan);
+    }
+
+    [Fact]
+    public void BrowsePage_RejectsInconsistentAndOverflowingSummaries()
+    {
+        var duplicate = Browse([Dir("parent/a"), Dir("parent/b"), Dir("parent/c")],
+            [Child("parent/a", 2), Child("parent/a", 3), Child("parent/b", 9, files: 0), Child("PARENT/c", 7)]);
+        var first = FolderTreemapLayout.ProjectBrowsePage(duplicate);
+        Assert.Empty(first.Entries);
+        Assert.Equal(2, first.InvalidCount);
+        Assert.Equal(1, first.UnknownCount);
+        var overflow = FolderTreemapLayout.ProjectBrowsePage(Browse([Dir("parent/a"), Dir("parent/b")],
+            [Child("parent/a", long.MaxValue), Child("parent/b", 1)]));
+        Assert.True(overflow.AggregateOverflow);
+        Assert.Empty(overflow.Entries);
+        Assert.Null(overflow.ObservedKnownLogicalBytes);
+        Assert.Empty(FolderTreemapLayout.ProjectBrowsePage(
+            VolumeFileIndexBrowseResult.Unavailable(VolumeFileIndexStatus.SnapshotChanged)).Entries);
+    }
+
+    [Fact]
+    public void BrowsePage_CaseCollisionAcrossKindsAndSummarySpellingsIsNotSelectable()
+    {
+        var page = Browse(
+            [Dir("parent/a"), new("parent/A", VolumeTraversalEntryKind.File, 7), Dir("parent/b")],
+            [Child("parent/a", 1), Child("parent/b", 2), Child("parent/B", 3)]);
+        var map = FolderTreemapLayout.ProjectBrowsePage(page);
+        Assert.Empty(map.Entries);
+        Assert.Equal(2, map.InvalidCount);
+        Assert.Equal(2, map.SourceCount);
+    }
 }

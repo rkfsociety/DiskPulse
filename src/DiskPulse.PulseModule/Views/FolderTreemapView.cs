@@ -23,7 +23,10 @@ public sealed class FolderTreemapView : UserControl
     private static readonly IBrush SelectedBorder = Brush.Parse("#D7F5FF");
     private static readonly IBrush TileBorder = Brush.Parse("#101A27");
 
+    private readonly TextBlock _title = new() { FontSize = 15, FontWeight = FontWeight.SemiBold };
+    private readonly TextBlock _description = Note("");
     private readonly TextBlock _coverage = Note("");
+    private bool _browsePage;
     private readonly TextBlock _omissions = Note("");
     private readonly TextBlock _selectedLabel = Note("");
     private readonly Canvas _canvas = new()
@@ -65,15 +68,6 @@ public sealed class FolderTreemapView : UserControl
 
     public FolderTreemapView()
     {
-        var title = new TextBlock
-        {
-            Text = L("Карта крупных папок", "Largest folders map"),
-            FontSize = 15,
-            FontWeight = FontWeight.SemiBold
-        };
-        var description = Note(L(
-            "Площадь пропорциональна наблюдаемым логическим байтам по именам, не физическому месту. Папки с неизвестными размерами файлов и слишком маленькие плитки не дорисовываются.",
-            "Area is proportional to observed logical bytes by name, not physical allocation. Folders with unknown file lengths and very small tiles are not drawn."));
         AutomationProperties.SetName(_picker, L("Выбор папки на карте", "Select folder on the map"));
 
         var frame = new Border
@@ -84,8 +78,8 @@ public sealed class FolderTreemapView : UserControl
             Child = _canvas
         };
         var panel = new StackPanel { Spacing = 6, MinWidth = 0 };
-        panel.Children.Add(title);
-        panel.Children.Add(description);
+        panel.Children.Add(_title);
+        panel.Children.Add(_description);
         panel.Children.Add(_coverage);
         panel.Children.Add(frame);
         panel.Children.Add(_omissions);
@@ -107,8 +101,25 @@ public sealed class FolderTreemapView : UserControl
     /// <summary>Replace the snapshot and clear any obsolete selection.</summary>
     public void SetResult(VolumeAnalysisResult? result)
     {
+        SetProjection(FolderTreemapLayout.Project(result), browsePage: false);
+    }
+
+    /// <summary>Show only the folder weights on this already verified index page.</summary>
+    public void SetBrowsePage(VolumeFileIndexBrowseResult result) =>
+        SetProjection(FolderTreemapLayout.ProjectBrowsePage(result), browsePage: true);
+
+    private void SetProjection(FolderTreemapProjection projection, bool browsePage)
+    {
+        _browsePage = browsePage;
+        _title.Text = browsePage ? L("Карта папок текущей страницы", "Folders map for this page") :
+            L("Карта крупных папок", "Largest folders map");
+        _description.Text = browsePage ? L(
+            "Только папки этой страницы снимка. Площадь — наблюдаемые рекурсивные логические байты по именам, не весь каталог и не физический объём. Выберите папку для перехода.",
+            "Only folders on this snapshot page. Area is observed recursive logical bytes by name, not the entire directory or physical allocation. Select a folder to browse.") : L(
+            "Площадь пропорциональна наблюдаемым логическим байтам по именам, не физическому месту. Папки с неизвестными размерами файлов и слишком маленькие плитки не дорисовываются.",
+            "Area is proportional to observed logical bytes by name, not physical allocation. Folders with unknown file lengths and very small tiles are not drawn.");
         bool hadSelection = SelectedRelativePath is not null;
-        _data = FolderTreemapLayout.Project(result);
+        _data = projection;
         SelectedRelativePath = null;
         _tiles.Clear();
         _canvas.Children.Clear();
@@ -165,7 +176,7 @@ public sealed class FolderTreemapView : UserControl
             _canvas.Children.Add(button);
         }
 
-        _choices = new[] { new FolderChoice(null, L("Все папки (без фильтра)", "All folders (no filter)")) }
+        _choices = new[] { new FolderChoice(null, (_browsePage ? L("Выберите папку для перехода", "Choose a folder to browse") : L("Все папки (без фильтра)", "All folders (no filter)"))) }
             .Concat(_data.Entries.Select(item => new FolderChoice(item.RelativePath,
                 $"{item.RelativePath} · {FormatBytes(item.LogicalBytes)}"))).ToArray();
         _changingSelection = true;
@@ -265,16 +276,22 @@ public sealed class FolderTreemapView : UserControl
                 string coverage = layout.DisplayedLogicalBytes < denominator && percent >= 99.995
                     ? $">{99.99:0.##}%" : percent > 0 && percent < 0.01
                     ? $"<{0.01:0.##}%" : $"≈{percent:0.##}%";
-                _coverage.Text += L($" · {coverage} известных наблюдаемых логических байтов",
-                    $" · {coverage} of known observed logical bytes");
+                _coverage.Text += _browsePage
+                    ? L($" · {coverage} известных логических байтов папок этой страницы",
+                        $" · {coverage} of known logical bytes in folders on this page")
+                    : L($" · {coverage} известных наблюдаемых логических байтов",
+                        $" · {coverage} of known observed logical bytes");
             }
             else _coverage.Text += L(" · доля неизвестна", " · coverage unknown");
         }
 
         var notes = new List<string>();
         if (_data.PartialScan)
-            notes.Add(L("Анализ неполный: размеры охватывают только наблюдавшихся потомков.",
-                "Analysis is partial: sizes cover observed descendants only."));
+            notes.Add(_browsePage
+                ? L("Снимок неполный: размеры охватывают только наблюдавшихся потомков.",
+                    "Snapshot is partial: sizes cover observed descendants only.")
+                : L("Анализ неполный: размеры охватывают только наблюдавшихся потомков.",
+                    "Analysis is partial: sizes cover observed descendants only."));
         if (_data.UnknownCount > 0)
             notes.Add(L($"Неизвестны размеры: {_data.UnknownCount:N0}", $"Unknown sizes: {_data.UnknownCount:N0}"));
         if (_data.OverflowCount > 0)
@@ -296,7 +313,7 @@ public sealed class FolderTreemapView : UserControl
     private void UpdateSelectedLabel() =>
         _selectedLabel.Text = SelectedRelativePath is string path
             ? L($"Выбрано: {path}", $"Selected: {path}")
-            : L("Фильтр по папке не выбран.", "No folder filter selected.");
+            : (_browsePage ? L("Выберите папку для перехода.", "Choose a folder to browse.") : L("Фильтр по папке не выбран.", "No folder filter selected."));
 
     private static TextBlock Note(string text) => new()
     {

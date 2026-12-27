@@ -45,6 +45,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private VolumeInventoryEntry? _volume;
     private string? _mount;
     private VolumeFileIndexDescriptor? _descriptor;
+    private FolderTreemapView? _browseMap;
     private string _lastQuery = "";
     private VolumeFileIndexSearchFilter _lastSearchFilter;
     private string _folder = "";
@@ -324,6 +325,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private void ResetResults()
     {
         _descriptor = null;
+        _browseMap = null;
         _browseMode = false;
         _sameSize = null;
         _category = null;
@@ -634,6 +636,20 @@ internal sealed class VolumeFileIndexPanel : UserControl
                 $"Все наблюдаемые потомки в снимке: файловых записей {recursiveFiles}, записей папок {recursiveFolders} · логически {recursiveBytes} (по путям, не физический объём)",
                 $"All observed descendants in snapshot: {recursiveFiles} file records, {recursiveFolders} folder records · {recursiveBytes} logical (by path, not physical allocation)") +
                 (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"));
+            if (result.Entries.Any(item => item.Kind == VolumeTraversalEntryKind.Directory))
+            {
+                var map = new FolderTreemapView();
+                map.SetBrowsePage(result);
+                _browseMap = map;
+                map.SelectionChanged += path =>
+                {
+                    if (path is not null && CanSelect && ReferenceEquals(_browseMap, map) &&
+                        _browseMode && _descriptor == snapshot &&
+                        string.Equals(_folder, actualFolder, StringComparison.Ordinal))
+                        _ = BrowseAsync(0, path, snapshot);
+                };
+                _rows.Children.Add(map);
+            }
             var children = result.ChildFolders.ToDictionary(child => child.RelativePath, StringComparer.Ordinal);
             foreach (var item in result.Entries)
             {
