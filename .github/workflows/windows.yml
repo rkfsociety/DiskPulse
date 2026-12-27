@@ -14,6 +14,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Parse installed updater integration scripts (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          foreach ($script in @('scripts/installed-update.ps1', 'scripts/test-installed-updater-integration.ps1')) {
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD.Path $script), [ref]$tokens, [ref]$errors)
+            if ($null -eq $ast -or $errors.Count -gt 0) { throw ("Syntax validation failed for " + $script + ": " + ($errors | Out-String)) }
+          }
       - name: Verify Windows PowerShell updater compatibility
         shell: powershell
         run: ./scripts/test-installed-updater-compat.ps1

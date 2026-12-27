@@ -302,7 +302,7 @@ function Invoke-LegacyUiUpgrade($app) {
             Assert-True (![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt'))) 'Legacy helper оставил marker ошибки.'
             Stop-OwnedProcess $newApp
         } finally { $newApp.Dispose() }
-        Write-Host "Реальный legacy UI A $previous -> B $version: A сам завершился, staging SHA, Inno, PID/окно B и данные подтверждены. Новый ACK и кэш не ожидаются."
+        Write-Host "Реальный legacy UI A $previous -> B ${version}: A сам завершился, staging SHA, Inno, PID/окно B и данные подтверждены. Новый ACK и кэш не ожидаются."
     } finally {
         if ($helperProcess) { $helperProcess.Dispose() }
     }
