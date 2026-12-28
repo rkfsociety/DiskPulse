@@ -110,13 +110,13 @@ public sealed class WindowsRootDirectoryAllocationTests
         {
             using var identity = WindowsIdentity.GetCurrent();
             Assert.NotNull(identity.User);
-            var originalAcl = directory.GetAccessControl();
+            string originalAccessSddl = directory.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
             var deniedAcl = directory.GetAccessControl();
             deniedAcl.AddAccessRule(new FileSystemAccessRule(identity.User!,
                 FileSystemRights.ListDirectory | FileSystemRights.ReadAttributes, AccessControlType.Deny));
-            directory.SetAccessControl(deniedAcl);
             try
             {
+                directory.SetAccessControl(deniedAcl);
                 bool? refused = WindowsMetadataAclScope.Run<bool?>(() =>
                 {
                     Assert.True(WindowsMetadataAclScope.CurrentTokenExcludesBackupRestore());
@@ -128,9 +128,21 @@ public sealed class WindowsRootDirectoryAllocationTests
                 }, null);
                 Assert.Equal(true, refused);
             }
-            finally { directory.SetAccessControl(originalAcl); }
+            finally
+            {
+                // SetAccessControl сохраняет только изменённые разделы. Простая
+                // передача исходного объекта GetAccessControl может не записать DACL.
+                // Заново загружаем исходное описание в свежий объект, явно помечая
+                // Access секцию изменённой, даже если проверка выше упала.
+                var restoreAcl = new DirectorySecurity();
+                restoreAcl.SetSecurityDescriptorSddlForm(originalAccessSddl, AccessControlSections.Access);
+                directory.SetAccessControl(restoreAcl);
+            }
+            Assert.Equal(originalAccessSddl,
+                directory.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access));
         }
-        finally { Directory.Delete(created, recursive: true); }
+        // Каталог заведомо пуст, не обходим его содержимое при удалении.
+        finally { Directory.Delete(created, recursive: false); }
     }
 
     [Fact]
