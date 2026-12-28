@@ -13,17 +13,24 @@ public sealed record NvmeHealthSample(string DeviceKey, DateTimeOffset ObservedA
 
 public enum NvmeHealthHistoryStatus
 {
-    Available, Empty, Saved, Unchanged, ConsentRequired, IdentityUnavailable, Unavailable, InvalidHistory, Busy, WriteBlocked
+    Available, Empty, Saved, PolicyUpdated, Unchanged, ConsentRequired, IdentityUnavailable, InvalidPolicy, Unavailable, InvalidHistory, Busy, WriteBlocked
 }
 
-public sealed record NvmeHealthHistoryResult(NvmeHealthHistoryStatus Status, IReadOnlyList<NvmeHealthSample> Samples);
+public sealed record NvmeHealthHistoryPolicy(int RetentionDays, int MinimumIntervalMinutes)
+{
+    public static NvmeHealthHistoryPolicy Default { get; } = new(90, 60);
+    internal bool IsValid => RetentionDays is >= 7 and <= 90 && MinimumIntervalMinutes is >= 15 and <= 1440;
+}
+
+public sealed record NvmeHealthHistoryResult(NvmeHealthHistoryStatus Status, IReadOnlyList<NvmeHealthSample> Samples)
+{
+    public NvmeHealthHistoryPolicy Policy { get; init; } = NvmeHealthHistoryPolicy.Default;
+}
 
 /// <summary>Локальные измерения здоровья; запись только при отдельном согласии
 /// для текущего наблюдения. Диски и контроллеры этот сервис не опрашивает.</summary>
 public sealed class NvmeHealthHistoryService
 {
-    internal static readonly TimeSpan Retention = TimeSpan.FromDays(90);
-    internal static readonly TimeSpan MinimumInterval = TimeSpan.FromHours(1);
     internal const int MaximumSamplesPerDevice = 2160;
     internal const int MaximumSamples = 3000;
     internal const int MaximumFileBytes = 2 * 1024 * 1024;
@@ -38,7 +45,7 @@ public sealed class NvmeHealthHistoryService
     private string HistoryPath => Path.Combine(_directory, "nvme-health-history.json");
     private string LockPath => HistoryPath + ".lock";
     private string StagingPath => HistoryPath + ".tmp";
-    private sealed record Document(int Version, NvmeHealthSample[] Samples);
+    private sealed record Document(int Version, NvmeHealthSample[] Samples, NvmeHealthHistoryPolicy? Policy = null);
     private enum PathKind { Missing, Expected, Unsafe }
 
     public NvmeHealthHistoryService(string dataDirectory) => _directory = Path.GetFullPath(dataDirectory);
@@ -55,9 +62,11 @@ public sealed class NvmeHealthHistoryService
             var primary = InspectPath(HistoryPath, false);
             if (primary == PathKind.Missing) return new(NvmeHealthHistoryStatus.Empty, []);
             if (primary == PathKind.Unsafe) return new(NvmeHealthHistoryStatus.Unavailable, []);
-            var samples = TryRead();
-            return samples is null ? new(NvmeHealthHistoryStatus.InvalidHistory, []) :
-                Result(NvmeHealthHistoryStatus.Available, Bound(samples, now), observation.StableHistoryKey!);
+            var document = TryRead();
+            if (document is null) return new(NvmeHealthHistoryStatus.InvalidHistory, []);
+            var policy = document.Policy ?? NvmeHealthHistoryPolicy.Default;
+            return Result(NvmeHealthHistoryStatus.Available, Bound(document.Samples, now, policy),
+                observation.StableHistoryKey!, policy);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
             System.Security.SecurityException or NotSupportedException)
@@ -66,9 +75,12 @@ public sealed class NvmeHealthHistoryService
         }
     }
 
-    public NvmeHealthHistoryResult Record(WindowsDiskTemperatureObservation observation, bool consent, DateTimeOffset now)
+    public NvmeHealthHistoryResult Record(WindowsDiskTemperatureObservation observation, bool consent, DateTimeOffset now,
+        int? retentionDays = null, int? minimumIntervalMinutes = null)
     {
         if (!consent) return new(NvmeHealthHistoryStatus.ConsentRequired, []);
+        if (retentionDays is < 7 or > 90 || minimumIntervalMinutes is < 15 or > 1440)
+            return new(NvmeHealthHistoryStatus.InvalidPolicy, []);
         if (observation.Status != WindowsDiskTemperatureStatus.Observed ||
             observation.Health is not { } health || !ValidKey(observation.StableHistoryKey))
             return new(NvmeHealthHistoryStatus.IdentityUnavailable, []);
@@ -97,18 +109,25 @@ public sealed class NvmeHealthHistoryService
                     return new(NvmeHealthHistoryStatus.Unavailable, []);
                 var primary = InspectPath(HistoryPath, false);
                 if (primary == PathKind.Unsafe) return new(NvmeHealthHistoryStatus.Unavailable, []);
-                NvmeHealthSample[]? old = primary == PathKind.Missing ? [] : TryRead();
-                if (old is null) return new(NvmeHealthHistoryStatus.InvalidHistory, []);
-                // Не теряем точки при откате часов и не подменяем будущее нулями.
-                var retained = Bound(old, now);
+                Document? document = primary == PathKind.Missing ? new(2, [], NvmeHealthHistoryPolicy.Default) : TryRead();
+                if (document is null) return new(NvmeHealthHistoryStatus.InvalidHistory, []);
+                var old = document.Samples;
+                var oldPolicy = document.Policy ?? NvmeHealthHistoryPolicy.Default;
+                // Не теряем точки при откате часов и не применяем изменение срока хранения.
+                var oldView = Bound(old, now, oldPolicy);
+                if (old.Any(x => x.ObservedAtUtc > now))
+                    return Result(NvmeHealthHistoryStatus.Unchanged, oldView, key, oldPolicy);
+                var policy = new NvmeHealthHistoryPolicy(retentionDays ?? oldPolicy.RetentionDays,
+                    minimumIntervalMinutes ?? oldPolicy.MinimumIntervalMinutes);
+                var retained = Bound(old, now, policy);
                 var latest = retained.Where(x => x.DeviceKey == key).MaxBy(x => x.ObservedAtUtc);
-                if (old.Any(x => x.ObservedAtUtc > now) ||
-                    latest is not null && sample.ObservedAtUtc - latest.ObservedAtUtc < MinimumInterval)
-                    return Result(NvmeHealthHistoryStatus.Unchanged, retained, key);
-                var bounded = Bound(retained.Append(sample), now);
-                if (!TryPublish(bounded, primary))
-                    return Result(NvmeHealthHistoryStatus.WriteBlocked, retained, key);
-                return Result(NvmeHealthHistoryStatus.Saved, bounded, key);
+                bool add = latest is null || sample.ObservedAtUtc - latest.ObservedAtUtc >= TimeSpan.FromMinutes(policy.MinimumIntervalMinutes);
+                var bounded = add ? Bound(retained.Append(sample), now, policy) : retained;
+                if (old.SequenceEqual(bounded) && policy == oldPolicy)
+                    return Result(NvmeHealthHistoryStatus.Unchanged, oldView, key, oldPolicy);
+                if (!TryPublish(bounded, primary, policy))
+                    return Result(NvmeHealthHistoryStatus.WriteBlocked, oldView, key, oldPolicy);
+                return Result(add ? NvmeHealthHistoryStatus.Saved : NvmeHealthHistoryStatus.PolicyUpdated, bounded, key, policy);
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
@@ -119,10 +138,10 @@ public sealed class NvmeHealthHistoryService
     }
 
     private static NvmeHealthHistoryResult Result(NvmeHealthHistoryStatus status,
-        IEnumerable<NvmeHealthSample> samples, string key) =>
-        new(status, samples.Where(s => s.DeviceKey == key).ToArray());
+        IEnumerable<NvmeHealthSample> samples, string key, NvmeHealthHistoryPolicy policy) =>
+        new(status, samples.Where(s => s.DeviceKey == key).ToArray()) { Policy = policy };
 
-    private NvmeHealthSample[]? TryRead()
+    private Document? TryRead()
     {
         if (InspectPath(HistoryPath, false) != PathKind.Expected) return null;
         using var stream = new FileStream(HistoryPath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -139,18 +158,20 @@ public sealed class NvmeHealthHistoryService
         Document? document;
         try { document = JsonSerializer.Deserialize<Document>(bytes.ToArray(), Options); }
         catch (JsonException) { return null; }
-        if (document is null || document.Version != 1 || document.Samples is null ||
+        if (document is null || document.Version is not (1 or 2) ||
+            (document.Version == 1 && document.Policy is not null) ||
+            (document.Version == 2 && document.Policy?.IsValid != true) || document.Samples is null ||
             document.Samples.Length > MaximumSamples || document.Samples.Any(x => !ValidSample(x)) ||
             document.Samples.GroupBy(x => x.DeviceKey, StringComparer.Ordinal).Any(group =>
                 group.Count() > MaximumSamplesPerDevice ||
                 group.Select(x => x.ObservedAtUtc).Distinct().Count() != group.Count()))
             return null;
-        return document.Samples;
+        return document;
     }
 
-    private bool TryPublish(NvmeHealthSample[] samples, PathKind original)
+    private bool TryPublish(NvmeHealthSample[] samples, PathKind original, NvmeHealthHistoryPolicy policy)
     {
-        var data = JsonSerializer.SerializeToUtf8Bytes(new Document(1, samples), Options);
+        var data = JsonSerializer.SerializeToUtf8Bytes(new Document(2, samples, policy), Options);
         if (data.Length > MaximumFileBytes || !SafeDirectoryChain(false) ||
             InspectPath(HistoryPath, false) != original || InspectPath(StagingPath, false) != PathKind.Missing)
             return false;
@@ -229,11 +250,14 @@ public sealed class NvmeHealthHistoryService
         sample.CompositeTemperatureCelsius is null or >= -272 and <= 300 &&
         sample.AvailableSparePercent is null or <= 100 && sample.SpareThresholdPercent is null or <= 100;
 
-    private static DateTimeOffset Cutoff(DateTimeOffset now) =>
-        now - DateTimeOffset.MinValue < Retention ? DateTimeOffset.MinValue : now - Retention;
+    private static DateTimeOffset Cutoff(DateTimeOffset now, NvmeHealthHistoryPolicy policy)
+    {
+        var retention = TimeSpan.FromDays(policy.RetentionDays);
+        return now - DateTimeOffset.MinValue < retention ? DateTimeOffset.MinValue : now - retention;
+    }
 
-    private static NvmeHealthSample[] Bound(IEnumerable<NvmeHealthSample> samples, DateTimeOffset now) =>
-        samples.Where(sample => sample.ObservedAtUtc >= Cutoff(now) && sample.ObservedAtUtc <= now)
+    private static NvmeHealthSample[] Bound(IEnumerable<NvmeHealthSample> samples, DateTimeOffset now, NvmeHealthHistoryPolicy policy) =>
+        samples.Where(sample => sample.ObservedAtUtc >= Cutoff(now, policy) && sample.ObservedAtUtc <= now)
             .GroupBy(sample => sample.DeviceKey, StringComparer.Ordinal)
             .SelectMany(group => group.OrderByDescending(sample => sample.ObservedAtUtc).Take(MaximumSamplesPerDevice))
             .OrderByDescending(sample => sample.ObservedAtUtc)

@@ -2,7 +2,7 @@ name: Windows build
 
 on:
   push:
-    branches: [main]
+    branches: [main, verify/diskpulse-final-analysis-20261228]
   pull_request:
   workflow_dispatch:
 

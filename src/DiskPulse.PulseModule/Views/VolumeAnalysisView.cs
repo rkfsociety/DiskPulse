@@ -17,6 +17,7 @@ public sealed class VolumeAnalysisView : UserControl
 {
     private readonly VolumeInventoryService _inventory = new();
     private readonly VolumeAnalysisService _analysis = new();
+    private readonly VolumeUsnObservationService _usn = new();
     private readonly ComboBox _mounts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly Button _refresh = new();
     private readonly Button _start = new();
@@ -26,6 +27,10 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly IPulseDialogService? _dialogs;
     private bool _awaitingAllocationConfirmation;
     private bool _allocationInProgress;
+    private readonly Button _usnCapture = new(), _usnCheck = new();
+    private readonly TextBlock _usnResult = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.9 };
+    private VolumeUsnCheckpoint? _usnCheckpoint;
+    private bool _awaitingUsnConfirmation, _usnInProgress;
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
     private readonly StackPanel _results = new() { Spacing = 10 };
@@ -109,6 +114,24 @@ public sealed class VolumeAnalysisView : UserControl
             allocation.Children.Add(_rootAllocation);
             allocation.Children.Add(_rootAllocationResult);
             content.Children.Add(Card(allocation));
+            var usn = new StackPanel { Spacing = 6 };
+            usn.Children.Add(Heading(L("Наблюдение журнала изменений NTFS", "NTFS change journal observation"), 13));
+            usn.Children.Add(Note(L("Явный запрос к существующему журналу всего тома. Сначала установите отметку, затем проверьте интервал. Только счётчики наблюдаемых записей журнала, не число файлов; индекс не обновляется. Отметка хранится в памяти до смены тома или обновления списка.",
+                "Explicit query of the existing volume-wide journal. Capture a checkpoint, then check the interval. Only counts of observed journal records, not file count; the index is not updated. The checkpoint remains in memory until volume selection or inventory refresh.")));
+            _usnCapture.Content = L("Установить отметку", "Capture checkpoint");
+            _usnCheck.Content = L("Проверить изменения", "Check changes");
+            var usnActions = new WrapPanel { Orientation = Orientation.Horizontal };
+            foreach (var button in new[] { _usnCapture, _usnCheck })
+            {
+                button.Classes.Add("secondary-btn");
+                button.Margin = new Thickness(0, 0, 8, 4);
+                usnActions.Children.Add(button);
+            }
+            _usnCapture.Click += (_, _) => _ = ObserveUsnAsync(check: false);
+            _usnCheck.Click += (_, _) => _ = ObserveUsnAsync(check: true);
+            usn.Children.Add(usnActions);
+            usn.Children.Add(_usnResult);
+            content.Children.Add(Card(usn));
         }
         if (OperatingSystem.IsWindows() && hostContext is not null)
         {
@@ -212,6 +235,20 @@ public sealed class VolumeAnalysisView : UserControl
                     if (folderState is not null) return new VolumeFileIndexComparison(folderState.Value);
                     return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
                         .CompareBaselineVolumeAsync(volume, mount, ageDays, ct);
+                }, ct),
+                (volume, mount, folder, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFolderHistoryResult(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .ReadFolderHistoryVolumeAsync(volume, mount, folder, ct);
+                }, ct),
+                (volume, mount, folder, snapshot, settings, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFolderHistoryResult(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .RecordFolderHistoryVolumeAsync(volume, mount, folder, snapshot, settings, confirmed: true, cancellationToken: ct);
                 }, ct));
             _indexPanel.BusyChanged += OnIndexBusyChanged;
             content.Children.Add(Card(_indexPanel));
@@ -231,6 +268,8 @@ public sealed class VolumeAnalysisView : UserControl
             _activeScan?.Cancel();
             if (_allocationInProgress)
                 _rootAllocationResult.Text = L("Остановка наблюдения…", "Stopping observation…");
+            else if (_usnInProgress)
+                _usnResult.Text = L("Остановка наблюдения журнала…", "Stopping journal observation…");
             else _status.Text = L("Остановка…", "Stopping…");
             UpdateControls();
         };
@@ -239,6 +278,7 @@ public sealed class VolumeAnalysisView : UserControl
             if (_updatingMounts || _activeScan is not null) return;
             _results.Children.Clear();
             _rootAllocationResult.Text = "";
+            ResetUsnObservation();
             _preferredMount = (_mounts.SelectedItem as MountChoice)?.Path;
             _status.Text = _preferredMount is null
                 ? L("Выберите том для анализа.", "Select a volume to analyze.")
@@ -256,7 +296,7 @@ public sealed class VolumeAnalysisView : UserControl
         DetachedFromVisualTree += (_, _) =>
         {
             // Не отменяем начатый пользователем анализ и не сбрасываем отчёт.
-            _lifetime.Detach(_awaitingAllocationConfirmation ? _activeScan : null);
+            _lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation) ? _activeScan : null);
             UpdateControls();
         };
         UpdateControls();
@@ -271,6 +311,7 @@ public sealed class VolumeAnalysisView : UserControl
         _indexPanel?.DisposeResources();
         _results.Children.Clear();
         _rootAllocationResult.Text = "";
+        ResetUsnObservation();
         UpdateControls();
     }
 
@@ -336,6 +377,8 @@ public sealed class VolumeAnalysisView : UserControl
         _start.IsEnabled = idle && Selected is not null && _admission.CanAnalyze;
         _rootAllocation.IsEnabled = idle && OperatingSystem.IsWindows() && _dialogs is not null &&
             _admission.CanAnalyze && Selected is { } choice && IsEligibleRootAllocation(choice.Volume, choice.Path);
+        _usnCapture.IsEnabled = _rootAllocation.IsEnabled;
+        _usnCheck.IsEnabled = _usnCapture.IsEnabled && _usnCheckpoint is not null;
         _admissionNotice.IsVisible = _admission.MutationActive;
         _mounts.IsEnabled = idle;
         _cancel.IsEnabled = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is { IsCancellationRequested: false };
@@ -353,6 +396,7 @@ public sealed class VolumeAnalysisView : UserControl
         _activeRead = cts;
         _results.Children.Clear();
         _rootAllocationResult.Text = "";
+        ResetUsnObservation();
         _status.Text = L("Чтение сведений о локальных томах…", "Reading local volume metadata…");
         _updatingMounts = true;
         _mounts.ItemsSource = null;
@@ -536,6 +580,105 @@ public sealed class VolumeAnalysisView : UserControl
             "\n" + L($"Пропущенные небезопасные записи: {Count(result.SkippedUnsafeEntries)} · папки не включены: {Count(result.DirectoryEntriesNotIncluded)} · измерено: {observed}",
                 $"Skipped unsafe entries: {Count(result.SkippedUnsafeEntries)} · folders excluded: {Count(result.DirectoryEntriesNotIncluded)} · observed: {observed}") +
             "\n" + L("Не физически уникальные блоки тома, не объём освобождения при удалении.", "Not physically unique volume blocks or reclaimable bytes.");
+    }
+
+    private void ResetUsnObservation()
+    {
+        _usnCheckpoint = null;
+        _usnResult.Text = "";
+    }
+
+    private async Task ObserveUsnAsync(bool check)
+    {
+        if (!Idle || !OperatingSystem.IsWindows() || _dialogs is null ||
+            Selected is not { } choice || !IsEligibleRootAllocation(choice.Volume, choice.Path)) return;
+        var checkpoint = _usnCheckpoint;
+        if (check && checkpoint is null) return;
+        using var admission = _admission.TryEnterAnalysis();
+        if (admission is null) return;
+        long generation = ++_generation;
+        using var cts = new CancellationTokenSource();
+        _activeScan = cts;
+        _awaitingUsnConfirmation = true;
+        _usnInProgress = true;
+        try
+        {
+            UpdateControls();
+            bool yes = await _dialogs.ConfirmAsync(L("Наблюдение существующего журнала NTFS", "Observe existing NTFS journal"),
+                L($"Том {choice.Path}: ограниченное чтение метаданных существующего журнала всего тома. Содержимое файлов не читается; имена и идентификаторы не сохраняются и не показываются. Индекс не изменяется. Понадобится обычный ручной анализ, если сведения недоступны. Продолжить?",
+                  $"Volume {choice.Path}: bounded read of the existing volume-wide journal metadata. No file contents; names and identifiers are not stored or displayed. The index is not modified. A regular manual analysis may be needed if data is unavailable. Continue?"),
+                L("Наблюдать", "Observe"), L("Отмена", "Cancel"), false, cts.Token);
+            if (!yes || !_lifetime.CanAcceptConfirmation(_activeScan, cts) || generation != _generation) return;
+            _awaitingUsnConfirmation = false;
+            if (!check) _usnCheckpoint = null;
+            _usnResult.Text = L("Получение сведений журнала…", "Reading journal metadata…");
+            var result = check
+                ? await _usn.CheckAsync(choice.Volume, choice.Path, checkpoint!, explicitConsent: true, token: cts.Token)
+                : await _usn.CaptureAsync(choice.Volume, choice.Path, explicitConsent: true, token: cts.Token);
+            if (cts.IsCancellationRequested && !_lifetime.IsDisposed &&
+                ReferenceEquals(_activeScan, cts) && generation == _generation)
+            {
+                _usnResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+                return;
+            }
+            if (!_lifetime.CanPublish(_activeScan, cts) || generation != _generation) return;
+            if (!check && result.Status == VolumeUsnObservationStatus.Captured)
+                _usnCheckpoint = result.Checkpoint;
+            if (result.Status == VolumeUsnObservationStatus.CheckpointInvalid)
+                _usnCheckpoint = null;
+            _usnResult.Text = FormatUsnObservation(result, _usnCheckpoint);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) &&
+                generation == _generation && !_awaitingUsnConfirmation)
+                _usnResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+        }
+        catch (Exception)
+        {
+            if (_lifetime.CanPublish(_activeScan, cts) && generation == _generation)
+                _usnResult.Text = L("Сведения журнала недоступны. Доступен обычный ручной анализ.", "Journal data unavailable. Regular manual analysis is available.");
+        }
+        finally
+        {
+            _awaitingUsnConfirmation = false;
+            _usnInProgress = false;
+            if (ReferenceEquals(_activeScan, cts)) _activeScan = null;
+            admission.Dispose();
+            UpdateControls();
+        }
+    }
+
+    public static string FormatUsnObservation(VolumeUsnObservationResult result, VolumeUsnCheckpoint? checkpoint)
+    {
+        string fallback = L("Обычный ручной анализ доступен отдельно; индекс не изменён.", "Regular manual analysis is available separately; the index is unchanged.");
+        string timestamp = result.ObservedAtUtc is { } observed
+            ? "\n" + L($"Наблюдение: {observed.ToLocalTime():g}", $"Observed: {observed.ToLocalTime():g}") : "";
+        string interval = checkpoint is null ? "" : "\n" +
+            L($"Отметка установлена: {checkpoint.CapturedAtUtc.ToLocalTime():g}", $"Checkpoint captured: {checkpoint.CapturedAtUtc.ToLocalTime():g}");
+        return result.Status switch
+        {
+            VolumeUsnObservationStatus.Captured when checkpoint is not null =>
+                L("Отметка текущего сеанса установлена. Нажмите «Проверить изменения» позднее.", "Session checkpoint captured. Select Check changes later.") + interval,
+            VolumeUsnObservationStatus.CursorUnchanged =>
+                L("Курсор журнала не продвинулся в момент проверки. Это не доказательство отсутствия изменений файлов.", "Journal cursor did not advance at the check. This does not prove that files are unchanged.") + timestamp + interval,
+            VolumeUsnObservationStatus.Advanced when result.Counts is { } counts =>
+                L($"Наблюдаемые записи журнала за проверенный интервал: {counts.Records:N0}. Создание: {counts.Create:N0}; удаление: {counts.Delete:N0}; переименование: {counts.Rename:N0}; жёсткие ссылки: {counts.HardLink:N0}; изменение данных: {counts.DataChange:N0}. Это не число уникальных файлов; причины могут пересекаться.",
+                  $"Observed journal records in the checked interval: {counts.Records:N0}. Create: {counts.Create:N0}; delete: {counts.Delete:N0}; rename: {counts.Rename:N0}; hard links: {counts.HardLink:N0}; data change: {counts.DataChange:N0}. Not a count of distinct files; reasons may overlap.") +
+                (result.MoreRecentEventsPossible ? "\n" + L("Возможны более новые записи после проверенной границы.", "More recent records beyond the checked boundary are possible.") : "") + timestamp + interval + "\n" + fallback,
+            VolumeUsnObservationStatus.AdvancedIncomplete =>
+                L("Интервал не удалось проверить полностью: счётчики неизвестны. Причиной может быть ограничение чтения или поддержка формата.", "Interval could not be fully verified: counts are unknown. Read limits or unsupported format may be the cause.") + "\n" + fallback,
+            VolumeUsnObservationStatus.CheckpointInvalid =>
+                L("Отметка недействительна: журнал пересоздан, вышел за пределы хранения или том изменился. Установите новую отметку.", "Checkpoint invalid: journal recreated, retention window exceeded or volume changed. Capture a new checkpoint.") + "\n" + fallback,
+            VolumeUsnObservationStatus.AccessDenied =>
+                L("Windows не разрешила чтение журнала с текущими правами. Права не повышались.", "Windows denied journal access with current permissions. No elevation was requested.") + "\n" + fallback,
+            VolumeUsnObservationStatus.JournalUnavailable =>
+                L("Существующий журнал недоступен. DiskPulse не создаёт и не изменяет журнал.", "Existing journal unavailable. DiskPulse does not create or alter it.") + "\n" + fallback,
+            VolumeUsnObservationStatus.Busy => L("Анализ уже выполняется в другом экземпляре.", "Analysis already running in another instance."),
+            VolumeUsnObservationStatus.Cancelled => L("Наблюдение отменено.", "Observation cancelled."),
+            VolumeUsnObservationStatus.Unsupported => L("Поддерживаются только подтверждённые локальные корни NTFS.", "Only confirmed local NTFS roots are supported."),
+            _ => L("Сведения журнала недоступны.", "Journal metadata unavailable.") + "\n" + fallback
+        };
     }
 
     private void RenderResult(VolumeAnalysisResult result, string mount)
