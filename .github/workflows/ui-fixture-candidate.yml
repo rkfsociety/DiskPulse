@@ -31,7 +31,13 @@ jobs:
           dotnet build tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-restore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (git status --porcelain -- '**/packages.lock.json') { throw 'Dependency lock files changed.' }
-      - name: Run actual Avalonia visible synthetic UI (Windows)
+      - name: Run actual Avalonia hosted-small synthetic UI (Windows, 1000x700)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          dotnet run --project tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-build --no-restore -- --hosted-small
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run actual Avalonia visible synthetic UI (Windows, full requested sizes)
         shell: pwsh
         timeout-minutes: 5
         run: |

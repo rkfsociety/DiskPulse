@@ -30,8 +30,11 @@ internal static class Program
     { SnapshotChecksum = new string('A', 64), SkippedExcludedDirectories = 0 };
 
     [STAThread]
-    public static int Main()
+    public static int Main(string[] args)
     {
+        bool hostedSmall = args.Length == 1 && args[0] == "--hosted-small";
+        if (args.Length != 0 && !hostedSmall) return 2;
+        if (hostedSmall) Console.WriteLine("Hosted-small fallback is 1000x700 only: NOT the full requested display sizes.");
         if (!OperatingSystem.IsWindows() && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY")))
         {
             Console.Error.WriteLine("UI fixture requires an X11 DISPLAY (use xvfb-run); no GUI result.");
@@ -46,10 +49,13 @@ internal static class Program
             {
                 try
                 {
+                    var modes = hostedSmall
+                        ? new[] { (Width: 1000, Height: 700, Embedded: false), (Width: 1000, Height: 700, Embedded: true) }
+                        : new[] { (Width: 1280, Height: 720, Embedded: false), (Width: 1920, Height: 1080, Embedded: true) };
                     foreach (var culture in new[] { "ru-RU", "en-US" })
-                    foreach (var mode in new[] { (Width: 1280, Height: 720, Embedded: false), (Width: 1920, Height: 1080, Embedded: true) })
+                    foreach (var mode in modes)
                         await Run(culture, mode.Width, mode.Height, mode.Embedded, timeout.Token);
-                    Console.WriteLine("All four visible synthetic index-panel UI scenarios passed. Not an installed host or hardware validation.");
+                    Console.WriteLine(hostedSmall ? "All four hosted-small 1000x700 synthetic UI scenarios passed, not full-sized or installed-host validation." : "All four visible synthetic index-panel UI scenarios passed. Not an installed host or hardware validation.");
                     completed.TrySetResult(0);
                 }
                 catch (Exception ex)
