@@ -172,7 +172,7 @@ internal static class Program
                 {
                     Title = "DiskPulse synthetic UI fixture",
                     Width = width, Height = height, SizeToContent = SizeToContent.Manual,
-                    SystemDecorations = SystemDecorations.None, CanResize = false, Content = layout
+                    CanResize = false, Content = layout
                 };
                 window.Show();
             });
