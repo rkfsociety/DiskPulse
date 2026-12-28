@@ -138,8 +138,22 @@ public sealed class WindowsRootDirectoryAllocationTests
                 restoreAcl.SetSecurityDescriptorSddlForm(originalAccessSddl, AccessControlSections.Access);
                 directory.SetAccessControl(restoreAcl);
             }
-            Assert.Equal(originalAccessSddl,
+            var originalDescriptor = new RawSecurityDescriptor(originalAccessSddl);
+            var restoredDescriptor = new RawSecurityDescriptor(
                 directory.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access));
+            Assert.NotNull(originalDescriptor.DiscretionaryAcl);
+            Assert.NotNull(restoredDescriptor.DiscretionaryAcl);
+            var originalDacl = new byte[originalDescriptor.DiscretionaryAcl!.BinaryLength];
+            var restoredDacl = new byte[restoredDescriptor.DiscretionaryAcl!.BinaryLength];
+            originalDescriptor.DiscretionaryAcl.GetBinaryForm(originalDacl, 0);
+            restoredDescriptor.DiscretionaryAcl.GetBinaryForm(restoredDacl, 0);
+            // Windows может нормализовать служебный флаг AutoInherited (AI).
+            // Состав и порядок ACE, их наследование, защита DACL и остальные
+            // флаги обязаны совпасть; игнорируем только этот служебный бит.
+            Assert.Equal(originalDacl, restoredDacl);
+            const ControlFlags ignored = ControlFlags.DiscretionaryAclAutoInherited;
+            Assert.Equal(originalDescriptor.ControlFlags & ~ignored,
+                restoredDescriptor.ControlFlags & ~ignored);
         }
         // Каталог заведомо пуст, не обходим его содержимое при удалении.
         finally { Directory.Delete(created, recursive: false); }
