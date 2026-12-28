@@ -35,6 +35,7 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
     private readonly StackPanel _results = new() { Spacing = 10 };
     private readonly VolumeFileIndexPanel? _indexPanel;
+    private readonly ManualContentComparisonView? _manualComparison;
     private CancellationTokenSource? _activeRead;
     private CancellationTokenSource? _activeScan;
     private readonly RetainedOperationLifetime _lifetime = new();
@@ -135,6 +136,9 @@ public sealed class VolumeAnalysisView : UserControl
         }
         if (OperatingSystem.IsWindows() && hostContext is not null)
         {
+            _manualComparison = new ManualContentComparisonView(hostContext.Dialogs, _admission);
+            _manualComparison.BusyChanged += OnIndexBusyChanged;
+            content.Children.Add(Card(_manualComparison));
             // Каталог индекса создаётся только при явном подтверждённом построении.
             // Чтение и очистка не создают новую папку и не запускают обход.
             string dataDirectory = hostContext.ModuleDataDirectory;
@@ -309,6 +313,7 @@ public sealed class VolumeAnalysisView : UserControl
         if (!_lifetime.Dispose(_activeRead, _activeScan)) return;
         _generation++;
         _indexPanel?.DisposeResources();
+        _manualComparison?.DisposeResources();
         _results.Children.Clear();
         _rootAllocationResult.Text = "";
         ResetUsnObservation();
@@ -368,7 +373,7 @@ public sealed class VolumeAnalysisView : UserControl
     }
 
     private MountChoice? Selected => _mounts.SelectedItem as MountChoice;
-    private bool Idle => _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true;
+    private bool Idle => _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true && _manualComparison?.IsBusy != true;
 
     private void UpdateControls()
     {
@@ -384,6 +389,7 @@ public sealed class VolumeAnalysisView : UserControl
         _cancel.IsEnabled = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is { IsCancellationRequested: false };
         _progress.IsVisible = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is not null;
         _indexPanel?.BindSelection(Selected?.Volume, Selected?.Path, idle && _admission.CanAnalyze);
+        _manualComparison?.SetCanOperate(idle && _admission.CanAnalyze);
     }
 
     private void OnIndexBusyChanged() => UpdateControls();

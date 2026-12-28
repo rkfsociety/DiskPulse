@@ -355,6 +355,17 @@ public sealed class VolumeAnalysisViewContractTests
     }
 
     [Fact]
+    public void ManualComparisonUsesSharedModuleAdmissionAndIsDisposedWithAnalysisView()
+    {
+        string source = Source();
+        Assert.Contains("new ManualContentComparisonView(hostContext.Dialogs, _admission)", source);
+        Assert.Contains("_manualComparison.BusyChanged += OnIndexBusyChanged", source);
+        Assert.Contains("_manualComparison?.IsBusy != true", source);
+        Assert.Contains("_manualComparison?.SetCanOperate(idle && _admission.CanAnalyze)", source);
+        Assert.Contains("_manualComparison?.DisposeResources()", source);
+    }
+
+    [Fact]
     public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
     {
         string source = Source();
