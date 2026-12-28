@@ -14,9 +14,12 @@ public enum WindowsDiskTemperatureStatus
 /// <summary>One OS-reported device sensor; index zero is not necessarily a composite sensor.</summary>
 public sealed record WindowsDiskTemperatureSensor(ushort Index, short? Celsius);
 
-/// <summary>On-demand observations, not a SMART verdict, wear percentage or lifetime estimate.</summary>
+/// <summary>On-demand observations; optional device-reported SMART, not a universal health verdict or lifetime prediction.</summary>
 public sealed record WindowsDiskTemperatureObservation(uint DiskNumber, WindowsDiskTemperatureStatus Status,
-    IReadOnlyList<WindowsDiskTemperatureSensor> Sensors, DateTimeOffset ObservedAtUtc);
+    IReadOnlyList<WindowsDiskTemperatureSensor> Sensors, DateTimeOffset ObservedAtUtc)
+{
+    public WindowsNvmeHealth? Health { get; init; }
+}
 
 public sealed class WindowsDiskTemperatureService
 {
@@ -27,6 +30,15 @@ public sealed class WindowsDiskTemperatureService
 
     public Task<WindowsDiskTemperatureObservation> ReadAsync(string? volumeId, uint selectedDiskNumber,
         CancellationToken cancellationToken = default) =>
+        ReadAsyncCore(volumeId, selectedDiskNumber, false, cancellationToken);
+
+    /// <summary>Отдельное явное чтение датчиков и поддерживаемого NVMe SMART.</summary>
+    public Task<WindowsDiskTemperatureObservation> ReadDiagnosticsAsync(string? volumeId, uint selectedDiskNumber,
+        CancellationToken cancellationToken = default) =>
+        ReadAsyncCore(volumeId, selectedDiskNumber, true, cancellationToken);
+
+    private static Task<WindowsDiskTemperatureObservation> ReadAsyncCore(string? volumeId, uint selectedDiskNumber,
+        bool includeHealth, CancellationToken cancellationToken) =>
         Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -34,12 +46,12 @@ public sealed class WindowsDiskTemperatureService
                 return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Unsupported);
             if (!WindowsNativeTemperatureSource.SetThreadErrorMode(1, out uint oldMode))
                 return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.MappingUnavailable);
-            try { return ReadFromSource(volumeId, selectedDiskNumber, new WindowsNativeTemperatureSource(), cancellationToken); }
+            try { return ReadFromSource(volumeId, selectedDiskNumber, new WindowsNativeTemperatureSource(), cancellationToken, includeHealth); }
             finally { WindowsNativeTemperatureSource.SetThreadErrorMode(oldMode, out _); }
         }, cancellationToken);
 
     internal static WindowsDiskTemperatureObservation ReadFromSource(string? volumeId, uint selectedDiskNumber,
-        IWindowsTemperatureSource source, CancellationToken token = default)
+        IWindowsTemperatureSource source, CancellationToken token = default, bool includeHealth = false)
     {
         token.ThrowIfCancellationRequested();
         if (!WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volumeId, out var canonical))
@@ -68,6 +80,10 @@ public sealed class WindowsDiskTemperatureService
 
         token.ThrowIfCancellationRequested();
         var sensors = disk.ReadTemperature();
+        token.ThrowIfCancellationRequested();
+        if (includeHealth && (disk.ReadIdentity() != before || !SameExtents(originalExtents, volume.ReadExtents())))
+            return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
+        var health = includeHealth ? disk.ReadHealth() : null;
         var observed = DateTimeOffset.UtcNow;
         token.ThrowIfCancellationRequested();
         if (disk.ReadIdentity() != before || !SameExtents(originalExtents, volume.ReadExtents()))
@@ -86,8 +102,8 @@ public sealed class WindowsDiskTemperatureService
             disk.ReadIdentity() != before || !SameExtents(originalExtents, freshVolume!.ReadExtents()))
             return Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.Changed);
         token.ThrowIfCancellationRequested();
-        return sensors is not null && sensors.Any(s => s.Celsius.HasValue)
-            ? new(selectedDiskNumber, WindowsDiskTemperatureStatus.Observed, sensors, observed)
+        return (sensors is not null && sensors.Any(s => s.Celsius.HasValue)) || health is not null
+            ? new(selectedDiskNumber, WindowsDiskTemperatureStatus.Observed, sensors ?? [], observed) { Health = health }
             : Unknown(selectedDiskNumber, WindowsDiskTemperatureStatus.SensorUnavailable);
     }
 
@@ -200,9 +216,10 @@ internal interface IWindowsTemperatureDisk : IDisposable
     WindowsTemperatureIdentity? ReadIdentity();
     WindowsStorageBus? ReadBus();
     IReadOnlyList<WindowsDiskTemperatureSensor>? ReadTemperature();
+    WindowsNvmeHealth? ReadHealth() => null;
 }
 
-/// <summary>Native adapter with only four fixed FILE_ANY_ACCESS metadata query shapes.</summary>
+/// <summary>Native adapter with fixed FILE_ANY_ACCESS metadata query shapes.</summary>
 internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
 {
     private const uint IoctlExtents = 0x00560000;
@@ -274,6 +291,20 @@ internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
                 WindowsDiskTemperatureService.MaximumSensors * WindowsDiskTemperatureService.TemperatureRowSize];
             int length = Query(handle, IoctlQueryProperty, PropertyQuery(52), data);
             return length < 0 ? null : WindowsDiskTemperatureService.ParseTemperature(data.AsSpan(0, length));
+        }
+
+        public WindowsNvmeHealth? ReadHealth()
+        {
+            // RetainAsynEvent documented on modern Windows; no fallback to a query clearing events.
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return null;
+            var request = WindowsNvmeHealthQuery.CreateRequest();
+            var data = new byte[WindowsNvmeHealthQuery.BufferSize];
+            try
+            {
+                int length = Query(handle, IoctlQueryProperty, request, data);
+                return length < 0 ? null : WindowsNvmeHealthQuery.Parse(data.AsSpan(0, length));
+            }
+            finally { Array.Clear(data); Array.Clear(request); }
         }
         public void Dispose() => handle.Dispose();
     }

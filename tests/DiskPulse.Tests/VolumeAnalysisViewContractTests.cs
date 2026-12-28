@@ -145,6 +145,20 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("_search(volume, mount, query, selectedFilter, offset, PageSize, cts.Token)", panel);
         Assert.Contains("SearchVolumeFilteredAsync(volume, mount, query, filter", source);
         Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
+        Assert.Contains("_pin.Click += (_, _) => _ = PinBaselineAsync()", panel);
+        Assert.Contains("_compare.Click += (_, _) => _ = CompareBaselineAsync()", panel);
+        Assert.Contains("PinBaselineVolumeAsync(volume, mount, confirmed: true", source);
+        Assert.Contains("CompareBaselineVolumeAsync(volume, mount, ageDays, ct)", source);
+        int comparisonStart = panel.IndexOf("private async Task CompareBaselineAsync()", StringComparison.Ordinal);
+        int clearStart = panel.IndexOf("private async Task ClearSnapshotAsync()", StringComparison.Ordinal);
+        Assert.True(comparisonStart > 0 && clearStart > comparisonStart);
+        string comparison = panel[comparisonStart..clearStart];
+        Assert.Contains("_compareBaseline(volume, mount, age, cts.Token)", comparison);
+        Assert.Contains("if (!CanPublish(cts)) return;", comparison);
+        Assert.Contains("result.CompleteCoverage", comparison);
+        Assert.Contains("does not confirm creation or deletion", comparison);
+        Assert.DoesNotContain("_save(", comparison);
+
         Assert.Contains("if (!AcceptConfirmation(yes, cts)) return;", panel);
         Assert.Contains("_lifetime.CanAcceptConfirmation(_active, cts)", panel);
         Assert.Contains("_lifetime.Detach(_awaitingConfirmation ? _active : null)", panel);

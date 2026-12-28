@@ -69,8 +69,8 @@ public sealed class VolumeInventoryView : UserControl
         // Длинные пояснения доступны в одном месте, а не повторяются в карточках.
         var notes = new StackPanel { Spacing = 6 };
         notes.Children.Add(StyledText(L(
-            "Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс накопителя можно проверить отдельно. SMART и тип носителя требуют других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
-            "Appearing here does not authorize cleanup. Type describes the logical volume. Drive model and interface can be checked separately. SMART and media type require other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."), "inventory-secondary"));
+            "Включение тома в этот список не разрешает очистку. Тип — логический; модель и интерфейс накопителя можно проверить отдельно. SMART доступен только для поддерживаемых устройств по запросу; тип носителя требует других данных. Сетевые и неизвестные устройства не опрашиваются. Объём показывается по данным ОС (квоты могут ограничивать доступ). Точки монтирования не суммируются.",
+            "Appearing here does not authorize cleanup. Type describes the logical volume. Drive model and interface can be checked separately. SMART is available on request only for supported devices; media type requires other data. Network and unknown devices are not probed. Capacity is reported by the OS (quotas may limit access). Mount points are not summed."), "inventory-secondary"));
         notes.Children.Add(StyledText(L(
             "Цвет полосы относится только к занятому объёму: от 85% — высокая заполненность, от 95% — почти полный том. Это не оценка здоровья устройства.",
             "Bar color refers only to capacity usage: from 85% high usage, from 95% nearly full. It is not a drive health score."), "inventory-secondary"));
@@ -518,8 +518,8 @@ public sealed class VolumeInventoryView : UserControl
                 var eligible = mapping.Disks.Where(d => d.Bus == WindowsStorageBus.Nvme).ToArray();
                 if (eligible.Length > 0) temperaturePanel.Children.Add(new TextBlock
                 {
-                    Text = L("Датчики температуры NVMe считываются по запросу; накопитель может проснуться. Индекс датчика не означает суммарную температуру или здоровье.",
-                        "NVMe temperature sensors are read on request; the drive may wake. A sensor index is not an aggregate temperature or health score."),
+                    Text = L("Датчики и SMART NVMe считываются по запросу; накопитель может проснуться. Журнал контроллера может охватывать несколько пространств имён. SMART не является прогнозом отказа.",
+                        "NVMe sensors and SMART are read on request; the drive may wake. The controller log may cover multiple namespaces. SMART cannot predict failure."),
                     TextWrapping = TextWrapping.Wrap, Opacity = 0.8
                 });
                 foreach (var disk in eligible)
@@ -528,7 +528,7 @@ public sealed class VolumeInventoryView : UserControl
                     var measure = new Button
                     {
                         HorizontalAlignment = HorizontalAlignment.Left,
-                        Content = L($"Температура · диск {disk.DiskNumber}", $"Temperature · disk {disk.DiskNumber}")
+                        Content = L($"Диагностика NVMe · диск {disk.DiskNumber}", $"NVMe diagnostics · disk {disk.DiskNumber}")
                     };
                     measure.Classes.Add("secondary-btn");
                     measure.Click += async (_, _) => await LoadWindowsTemperatureAsync(volume, disk.DiskNumber, generation, measure, temp);
@@ -602,30 +602,19 @@ public sealed class VolumeInventoryView : UserControl
         using var cts = new CancellationTokenSource();
         _activeMappingRead = cts;
         button.IsEnabled = false;
-        resultText.Text = L("Чтение температуры…", "Reading temperature…");
+        resultText.Text = L("Чтение диагностики…", "Reading diagnostics…");
         try
         {
-            // Отдельный запрос; отсутствие источника не подменяем случайной температурой
-            // или нулём. Каждый индекс датчика отображается отдельно.
-            var result = await _windowsTemperature.ReadAsync(volume.LogicalId, disk, cts.Token);
+            // Явный запрос. Никаких фоновых опросов или записи данных.
+            var result = await _windowsTemperature.ReadDiagnosticsAsync(volume.LogicalId, disk, cts.Token);
             if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
-            if (result.Status != WindowsDiskTemperatureStatus.Observed)
-            {
-                resultText.Text = L("Датчики температуры не подтверждены. Здоровье и износ: —", "Temperature sensors unavailable or unverified. Health and wear: —");
-                return;
-            }
-            resultText.Text = string.Join(Environment.NewLine, result.Sensors.Select(sensor =>
-            {
-                string value = sensor.Celsius is short degrees ? $"{degrees} °C" : "—";
-                return L($"Датчик {sensor.Index}: {value}", $"Sensor {sensor.Index}: {value}");
-            })) + Environment.NewLine + L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}. Здоровье и износ: —",
-                $"Observed: {result.ObservedAtUtc.ToLocalTime():g}. Health and wear: —");
+            resultText.Text = FormatWindowsDiagnostics(result);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception)
         {
             if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
-                resultText.Text = L("Температура недоступна.", "Temperature unavailable.");
+                resultText.Text = L("Диагностика недоступна.", "Diagnostics unavailable.");
         }
         finally
         {
@@ -633,6 +622,55 @@ public sealed class VolumeInventoryView : UserControl
             if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
                 button.IsEnabled = true;
         }
+    }
+
+    internal static string FormatWindowsDiagnostics(WindowsDiskTemperatureObservation result)
+    {
+        if (result.Status != WindowsDiskTemperatureStatus.Observed)
+            return L("Диагностика недоступна или принадлежность данных не подтверждена. SMART: —",
+                "Diagnostics unavailable or device identity unverified. SMART: —");
+        var lines = result.Sensors.Select(sensor =>
+        {
+            string value = sensor.Celsius is short degrees ? $"{degrees} °C" : "—";
+            return L($"Датчик {sensor.Index}: {value}", $"Sensor {sensor.Index}: {value}");
+        }).ToList();
+        if (!result.Sensors.Any(sensor => sensor.Celsius.HasValue))
+            lines.Add(L("Датчики температуры Windows: —", "Windows temperature sensors: —"));
+        if (result.Health is { } health)
+        {
+            string Percentage(int? value) => value.HasValue ? $"{value}%" : "—";
+            string Bytes(System.Numerics.BigInteger? value) =>
+                value.HasValue ? $"≈{value.Value:N0} " + L("байт", "bytes") : "—";
+            var warnings = new List<string>();
+            if ((health.CriticalWarning & 1) != 0) warnings.Add(L("низкий запас", "spare below threshold"));
+            if ((health.CriticalWarning & 2) != 0) warnings.Add(L("температура вне порога", "temperature threshold"));
+            if ((health.CriticalWarning & 4) != 0) warnings.Add(L("снижение надёжности", "reliability degraded"));
+            if ((health.CriticalWarning & 8) != 0) warnings.Add(L("носитель только для чтения", "media read-only"));
+            if ((health.CriticalWarning & 16) != 0) warnings.Add(L("отказ резервного устройства памяти", "memory backup device failed"));
+            if ((health.CriticalWarning & 224) != 0) warnings.Add(L("другие флаги", "other flags"));
+            string warning = warnings.Count > 0 ? $"0x{health.CriticalWarning:X2} · {string.Join(", ", warnings)}"
+                : L("нет активных флагов (не гарантия исправности)", "no active flags reported (not a health guarantee)");
+            string temp = health.CompositeTemperatureCelsius is short degrees ? $"{degrees} °C" : "—";
+            string used = health.PercentageUsed == 255 ? "255%+" : $"{health.PercentageUsed}%";
+            lines.Add(L($"NVMe SMART: {warning}", $"NVMe SMART: {warning}"));
+            lines.Add(L($"Составная температура: {temp}", $"Composite temperature: {temp}"));
+            lines.Add(L($"Оценка ресурса: осталось {health.RemainingEnduranceEstimatePercent}%, использовано {used}",
+                $"Endurance estimate: {health.RemainingEnduranceEstimatePercent}% remaining, {used} used"));
+            lines.Add(L($"Запас: {Percentage(health.AvailableSparePercent)} · порог {Percentage(health.SpareThresholdPercent)}",
+                $"Spare: {Percentage(health.AvailableSparePercent)} · threshold {Percentage(health.SpareThresholdPercent)}"));
+            lines.Add(L($"Чтение: {Bytes(health.HostReadBytesRoundedUp)}", $"Read: {Bytes(health.HostReadBytesRoundedUp)}"));
+            lines.Add(L($"Запись: {Bytes(health.HostWrittenBytesRoundedUp)}", $"Written: {Bytes(health.HostWrittenBytesRoundedUp)}"));
+            lines.Add(L($"Наработка: {health.PowerOnHours:N0} ч · включения: {health.PowerCycles:N0}",
+                $"Power-on: {health.PowerOnHours:N0} h · cycles: {health.PowerCycles:N0}"));
+            lines.Add(L($"Аварийные отключения: {health.UnsafeShutdowns:N0}", $"Unsafe shutdowns: {health.UnsafeShutdowns:N0}"));
+            lines.Add(L($"Ошибки носителя: {health.MediaErrors:N0} · записей журнала ошибок: {health.ErrorLogEntries:N0}",
+                $"Media errors: {health.MediaErrors:N0} · error log entries: {health.ErrorLogEntries:N0}"));
+        }
+        else lines.Add(L("SMART и ресурс: —", "SMART and endurance: —"));
+        lines.Add(L("Переназначенные секторы и состояние файловой системы: —",
+            "Reallocated sectors and file system state: —"));
+        lines.Add(L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}", $"Observed: {result.ObservedAtUtc.ToLocalTime():g}"));
+        return string.Join(Environment.NewLine, lines);
     }
 
     private static string Capacity(long? bytes)

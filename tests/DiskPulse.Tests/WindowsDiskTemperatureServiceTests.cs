@@ -148,6 +148,48 @@ public sealed class WindowsDiskTemperatureServiceTests
         Assert.Empty(fake.OpenedDisks);
     }
 
+    [Fact]
+    public void Diagnostics_RequiresExplicitRequestAndKeepsIndependentObservation()
+    {
+        var fake = new Source { Sensors = null, Health = WindowsNvmeHealthQueryTests.ParseFixture() };
+        Assert.Null(Read(fake).Health);
+        Assert.Equal(0, fake.HealthReads);
+        var result = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.Equal(WindowsDiskTemperatureStatus.Observed, result.Status);
+        Assert.NotNull(result.Health);
+        Assert.Empty(result.Sensors);
+        Assert.Equal(1, fake.HealthReads);
+    }
+
+    [Fact]
+    public void Diagnostics_RejectsChangedMappingBeforeHealthAndChangedIdentityAfterHealth()
+    {
+        var fake = new Source { ChangeExtentsAfterTemperature = true, Health = WindowsNvmeHealthQueryTests.ParseFixture() };
+        var changed = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.Equal(WindowsDiskTemperatureStatus.Changed, changed.Status);
+        Assert.Null(changed.Health);
+        Assert.Equal(0, fake.HealthReads);
+        fake = new Source { ChangeIdentityOnFreshOpen = true, Health = WindowsNvmeHealthQueryTests.ParseFixture() };
+        changed = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.Equal(WindowsDiskTemperatureStatus.Changed, changed.Status);
+        Assert.Empty(changed.Sensors);
+        Assert.Null(changed.Health);
+        Assert.Equal(1, fake.HealthReads);
+        Assert.Equal(4, fake.Closed);
+    }
+
+    [Theory]
+    [InlineData(WindowsStorageBus.Sata)]
+    [InlineData(WindowsStorageBus.Usb)]
+    [InlineData(WindowsStorageBus.NvmeOf)]
+    public void Diagnostics_NeverReadsNvmeLogOnOtherBuses(WindowsStorageBus bus)
+    {
+        var fake = new Source { Bus = bus };
+        var result = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.Null(result.Health);
+        Assert.Equal(0, fake.HealthReads);
+    }
+
     private static WindowsDiskTemperatureObservation Read(Source fake) =>
         WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake);
 
@@ -157,6 +199,8 @@ public sealed class WindowsDiskTemperatureServiceTests
         public bool ChangeExtentsAfterTemperature { get; set; }
         public bool ChangeIdentityOnFreshOpen { get; set; }
         public IReadOnlyList<WindowsDiskTemperatureSensor>? Sensors { get; set; } = [new(0, 48)];
+        public WindowsNvmeHealth? Health { get; set; }
+        public int HealthReads { get; private set; }
         public List<uint> OpenedDisks { get; } = [];
         public int Closed { get; private set; }
         public int TemperatureReads { get; private set; }
@@ -184,6 +228,7 @@ public sealed class WindowsDiskTemperatureServiceTests
                 source.TemperatureReads++;
                 return source.Sensors;
             }
+            public WindowsNvmeHealth? ReadHealth() { source.HealthReads++; return source.Health; }
             public void Dispose() => source.Closed++;
         }
     }

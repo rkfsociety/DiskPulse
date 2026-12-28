@@ -178,6 +178,20 @@ public sealed class VolumeAnalysisView : UserControl
                         VolumeFileIndexStatus.RecoveryRequired => L("Неизвестный файл сохранён и не удалён.", "An unknown file was preserved and not deleted."),
                         _ => L("Не удалось полностью очистить индекс. Повторите проверку.", "Index could not be fully cleared. Check again.")
                     };
+                }, ct),
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFileIndexWriteResult(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .PinBaselineVolumeAsync(volume, mount, confirmed: true, cancellationToken: ct);
+                }, ct),
+                (volume, mount, ageDays, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFileIndexComparison(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .CompareBaselineVolumeAsync(volume, mount, ageDays, ct);
                 }, ct));
             _indexPanel.BusyChanged += OnIndexBusyChanged;
             content.Children.Add(Card(_indexPanel));
