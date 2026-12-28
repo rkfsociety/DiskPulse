@@ -355,6 +355,47 @@ public sealed class VolumeAnalysisViewContractTests
     }
 
     [Fact]
+    public void TreeAllocationUiRequiresExplicitConsentAndReportsPartialAsUnknown()
+    {
+        string source = Source();
+        Assert.Contains("_treeAllocation.Click += (_, _) => _ = ObserveTreeAllocationAsync()", source);
+        Assert.Contains("_treeAllocation.IsEnabled = _rootAllocation.IsEnabled", source);
+        int start = source.IndexOf("private async Task ObserveTreeAllocationAsync()", StringComparison.Ordinal);
+        int format = source.IndexOf("public static string FormatTreeAllocation(", StringComparison.Ordinal);
+        Assert.True(start > 0 && format > start);
+        string operation = source[start..format];
+        Assert.Contains("_dialogs.ConfirmAsync", operation);
+        Assert.Contains("_lifetime.CanAcceptConfirmation(_activeScan, cts)", operation);
+        Assert.Contains("_admission.TryEnterAnalysis()", operation);
+        Assert.Contains("_treeAllocationService.ObserveAsync(choice.Volume, choice.Path", operation);
+        Assert.Contains("explicitConsent: true, token: cts.Token", operation);
+        Assert.Contains("_lifetime.CanPublish(_activeScan, cts)", operation);
+        Assert.DoesNotContain("ObserveAsync(choice.Volume, choice.Path", source[..start]);
+        Assert.DoesNotContain("BuildFromVolumeAsync", operation);
+        var partial = new VolumeNtfsTreeAllocationResult(VolumeNtfsTreeAllocationStatus.Partial)
+        {
+            KnownReportedAllocationBytes = 1024, CompleteObservedRegularFileAllocationBytes = 1024,
+            DirectoriesObserved = 42, LimitReached = true
+        };
+        string text = VolumeAnalysisView.FormatTreeAllocation(partial);
+        Assert.EndsWith("—", text.Split('\n')[0]);
+        Assert.Contains("42", text);
+        string complete = VolumeAnalysisView.FormatTreeAllocation(partial with { Status = VolumeNtfsTreeAllocationStatus.Observed, LimitReached = false });
+        Assert.DoesNotContain("—", complete.Split('\n')[0]);
+    }
+
+    [Fact]
+    public void ManualComparisonUsesSharedModuleAdmissionAndIsDisposedWithAnalysisView()
+    {
+        string source = Source();
+        Assert.Contains("new ManualContentComparisonView(hostContext.Dialogs, _admission)", source);
+        Assert.Contains("_manualComparison.BusyChanged += OnIndexBusyChanged", source);
+        Assert.Contains("_manualComparison?.IsBusy != true", source);
+        Assert.Contains("_manualComparison?.SetCanOperate(idle && _admission.CanAnalyze)", source);
+        Assert.Contains("_manualComparison?.DisposeResources()", source);
+    }
+
+    [Fact]
     public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
     {
         string source = Source();
@@ -381,7 +422,7 @@ public sealed class VolumeAnalysisViewContractTests
         int dispose = source.IndexOf("public void DisposeResources()", StringComparison.Ordinal);
         Assert.True(detach > 0 && dispose > detach);
         string hidden = source[detach..dispose];
-        Assert.Contains("_lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation) ? _activeScan : null);", hidden);
+        Assert.Contains("_lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation || _awaitingTreeAllocationConfirmation) ? _activeScan : null);", hidden);
         Assert.DoesNotContain(".Cancel()", hidden);
         Assert.DoesNotContain("_results.Children.Clear()", hidden);
         Assert.DoesNotContain("ReloadVolumesAsync()", hidden);

@@ -7,8 +7,9 @@ namespace Cleaner;
 
 /// <summary>
 /// Только запрос метаданных по уже удерживаемому доверенному handle локального NTFS.
-/// Не содержит CreateFile/OpenFileById, не разрешает пути и не открывает дочерние
-/// объекты. Вызывающая сторона обязана обеспечить доверенный корень и эксклюзивное
+/// Не открывает путь или содержимое. Отдельный OpenObservedDirectory открывает
+/// только ранее наблюдавшийся дочерний каталог по ID в ограниченном scope.
+/// Вызывающая сторона обязана обеспечить доверенный корень и эксклюзивное
 /// использование курсора перечисления; совпадение GUID/ID не заменяет этот контракт.
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -66,6 +67,104 @@ internal static class WindowsNtfsDirectoryMetadataReader
         finally { if (held) retainedDirectory.DangerousRelease(); }
     }
 
+    internal static WindowsAllocationDirectoryRead ReadTreeChildren(
+        SafeFileHandle retainedDirectory, string confirmedVolumeGuidRoot,
+        WindowsNtfsDirectoryState expectedParent, int remainingRecords, TimeSpan remainingDuration, CancellationToken token)
+    {
+        if (!IsGuidRoot(confirmedVolumeGuidRoot) || retainedDirectory.IsInvalid || retainedDirectory.IsClosed)
+            return new(WindowsDirectoryLookupStatus.ParentUnavailable);
+        if (token.IsCancellationRequested) return new(WindowsDirectoryLookupStatus.Cancelled);
+        bool held = false;
+        try
+        {
+            retainedDirectory.DangerousAddRef(ref held);
+            using var source = new NativeBatchSource(retainedDirectory.DangerousGetHandle(), confirmedVolumeGuidRoot, useNormalizedName: true);
+            return WindowsAllocationDirectoryEnumeration.Read(source, expectedParent, remainingRecords, remainingDuration, token);
+        }
+        catch (ObjectDisposedException) { return new(WindowsDirectoryLookupStatus.ParentUnavailable); }
+        finally { if (held) retainedDirectory.DangerousRelease(); }
+    }
+
+    /// <summary>
+    /// Caller должен передать точный объект из последнего полного наблюдения
+    /// этого удерживаемого родителя (проверяется NativeAllocationTreeDirectory).
+    /// Имя используется только для сравнения увиденной ОС связи с родителем,
+    /// не подставляется в открываемый путь. Не выдаёт file content handle.
+    /// </summary>
+    internal static SafeFileHandle? OpenObservedDirectory(
+        SafeFileHandle parent, string guid, WindowsNtfsDirectoryState expectedParent,
+        WindowsDirectoryMetadataObservation observed, CancellationToken token,
+        out WindowsNtfsDirectoryState childState)
+    {
+        childState = default;
+        if (token.IsCancellationRequested || !IsGuidRoot(guid) ||
+            !WindowsAllocationTreeObservation.IsSafeOrdinaryDirectory(observed) ||
+            observed.FileId == expectedParent.FileId ||
+            !WindowsMetadataAclScope.CurrentTokenExcludesBackupRestore() ||
+            WindowsPlaceholderExposure.ReadModeForDiagnostics() != 2 ||
+            !TryReadVerifiedTreeState(parent, guid, out var before) || before != expectedParent ||
+            !TryReadNormalizedPath(parent, out var parentName))
+            return null;
+
+        var descriptor = new FileIdDescriptor { Size = 24, Type = 0, Id = observed.FileId };
+        // OpenFileById принимает handle любого объекта того же тома как hint.
+        // Только READ_ATTRIBUTES: FILE_LIST_DIRECTORY (0x1) совпадает с
+        // FILE_READ_DATA для файла при переиспользованном ID. Даже ошибочный
+        // ID не получает права читать содержимое. FILE_ID_BOTH_DIR_INFO
+        // документирует отсутствие специальных access rights для запроса.
+        // Если фактическая ФС требует больше прав, ветка недоступна.
+        // No-follow, no-recall; не обещаем поведение всех фильтров.
+        var child = OpenFileById(parent, ref descriptor, 0x80u,
+            FileShare.Read | FileShare.Write | FileShare.Delete, IntPtr.Zero,
+            0x02000000u | 0x00200000u | 0x00100000u);
+        bool verified = false;
+        try
+        {
+            if (child.IsInvalid || token.IsCancellationRequested ||
+                !TryReadVerifiedTreeState(child, guid, out var actual) ||
+                !WindowsAllocationTreeObservation.MatchesDirectory(actual, expectedParent, observed) ||
+                !TryReadNormalizedPath(child, out var childName) ||
+                !TryReadNormalizedPath(parent, out var parentAfter) ||
+                !parentName.Equals(parentAfter, StringComparison.OrdinalIgnoreCase) ||
+                !IsObservedDirectChildName(parentAfter, childName, observed.Name) ||
+                !TryReadVerifiedTreeState(parent, guid, out var after) || after != expectedParent ||
+                token.IsCancellationRequested)
+                return null;
+            // Состояние/принадлежность проверены повторно перед передачей handle.
+            // Это best effort, не гарантия атомарности против любых изменений ФС.
+            childState = actual;
+            verified = true;
+            return child;
+        }
+        finally { if (!verified) child.Dispose(); }
+    }
+
+    internal static bool IsObservedDirectChildName(string parentName, string childName, string observedName)
+    {
+        if (!WindowsDirectoryMetadataParser.IsSingleSafeComponent(observedName)) return false;
+        string prefix = parentName.TrimEnd('\\') + "\\";
+        return childName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            childName.AsSpan(prefix.Length).SequenceEqual(observedName.AsSpan());
+    }
+
+    private static bool TryReadNormalizedPath(SafeFileHandle handle, out string name)
+    {
+        name = "";
+        bool held = false;
+        try
+        {
+            handle.DangerousAddRef(ref held);
+            var buffer = new StringBuilder(NameCapacity);
+            uint count = GetFinalPathNameByHandleW(handle.DangerousGetHandle(), buffer,
+                (uint)buffer.Capacity, VolumeNameGuid);
+            if (count == 0 || count >= buffer.Capacity) return false;
+            name = buffer.ToString();
+            return true;
+        }
+        catch (ObjectDisposedException) { return false; }
+        finally { if (held) handle.DangerousRelease(); }
+    }
+
     /// <summary>Состояние уже проверенного родителя; не доказывает безопасное приобретение handle.</summary>
     internal static bool TryReadVerifiedState(SafeFileHandle retainedDirectory, string confirmedVolumeGuidRoot,
         out WindowsNtfsDirectoryState state)
@@ -83,6 +182,26 @@ internal static class WindowsNtfsDirectoryMetadataReader
         finally { if (held) retainedDirectory.DangerousRelease(); }
     }
 
+    // Handle по FileID может не иметь обычного открытого имени. Запрашиваем
+    // нормализованное GUID-имя у уже удерживаемого объекта, не открывая путь.
+    // Если ОС не может его предоставить — ветка не считается подтверждённой.
+    internal static bool TryReadVerifiedTreeState(SafeFileHandle retainedDirectory, string confirmedVolumeGuidRoot,
+        out WindowsNtfsDirectoryState state)
+    {
+        state = default;
+        if (!IsGuidRoot(confirmedVolumeGuidRoot) || retainedDirectory.IsInvalid || retainedDirectory.IsClosed)
+            return false;
+        bool held = false;
+        try
+        {
+            retainedDirectory.DangerousAddRef(ref held);
+            return TryReadState(retainedDirectory.DangerousGetHandle(), confirmedVolumeGuidRoot,
+                out state, useNormalizedName: true);
+        }
+        catch (ObjectDisposedException) { return false; }
+        finally { if (held) retainedDirectory.DangerousRelease(); }
+    }
+
     internal static bool IsGuidRoot(string? root)
     {
         const string prefix = @"\\?\Volume{";
@@ -91,7 +210,8 @@ internal static class WindowsNtfsDirectoryMetadataReader
             Guid.TryParseExact(root.AsSpan(prefix.Length, 36), "D", out _);
     }
 
-    private static bool TryReadState(IntPtr handle, string expectedGuidRoot, out WindowsNtfsDirectoryState state)
+    private static bool TryReadState(IntPtr handle, string expectedGuidRoot, out WindowsNtfsDirectoryState state,
+        bool useNormalizedName = false)
     {
         state = default;
         if (GetFileType(handle) != FileTypeDisk ||
@@ -121,7 +241,7 @@ internal static class WindowsNtfsDirectoryMetadataReader
         // SMB не имеет Volume GUID path; не применяем DOS/NT fallback.
         // Данные полного имени не покидают этот метод/не журналируются.
         var finalName = new StringBuilder(NameCapacity);
-        uint count = GetFinalPathNameByHandleW(handle, finalName, (uint)finalName.Capacity, VolumeNameGuid | FileNameOpened);
+        uint count = GetFinalPathNameByHandleW(handle, finalName, (uint)finalName.Capacity, VolumeNameGuid | (useNormalizedName ? 0u : FileNameOpened));
         if (count == 0 || count >= finalName.Capacity ||
             !finalName.ToString().StartsWith(expectedGuidRoot, StringComparison.OrdinalIgnoreCase))
             return false;
@@ -136,15 +256,17 @@ internal static class WindowsNtfsDirectoryMetadataReader
     {
         private readonly IntPtr _handle;
         private readonly string _expectedGuidRoot;
+        private readonly bool _useNormalizedName;
         private readonly IntPtr _memory = Marshal.AllocHGlobal(WindowsDirectoryMetadataParser.MaximumBufferBytes);
 
-        internal NativeBatchSource(IntPtr handle, string expectedGuidRoot)
+        internal NativeBatchSource(IntPtr handle, string expectedGuidRoot, bool useNormalizedName = false)
         {
             _handle = handle;
             _expectedGuidRoot = expectedGuidRoot;
+            _useNormalizedName = useNormalizedName;
         }
 
-        public bool TryReadState(out WindowsNtfsDirectoryState state) => WindowsNtfsDirectoryMetadataReader.TryReadState(_handle, _expectedGuidRoot, out state);
+        public bool TryReadState(out WindowsNtfsDirectoryState state) => WindowsNtfsDirectoryMetadataReader.TryReadState(_handle, _expectedGuidRoot, out state, _useNormalizedName);
 
         public WindowsDirectoryBatchReadStatus ReadBatch(bool restart, byte[] zeroedBuffer)
         {
@@ -167,6 +289,20 @@ internal static class WindowsNtfsDirectoryMetadataReader
             finally { Marshal.FreeHGlobal(_memory); }
         }
     }
+
+    // FILE_ID_DESCRIPTOR: DWORD size, enum FILE_ID_TYPE, 16-byte union.
+    // FileIdType=0, 64-bit NTFS ID at union byte 8. Остаток union нулевой.
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct FileIdDescriptor
+    {
+        [FieldOffset(0)] public uint Size;
+        [FieldOffset(4)] public int Type;
+        [FieldOffset(8)] public ulong Id;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle OpenFileById(SafeFileHandle volumeHint, ref FileIdDescriptor descriptor,
+        uint access, FileShare share, IntPtr security, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ByHandleInformation

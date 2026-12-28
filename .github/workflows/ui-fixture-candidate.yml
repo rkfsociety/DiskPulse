@@ -1,0 +1,62 @@
+name: Candidate visible UI fixture
+
+on:
+  push:
+    branches: [verify/diskpulse-content-tree-ui-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ui:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore pinned contracts and production dependency locks
+        shell: pwsh
+        run: |
+          ./scripts/restore-contracts.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore DiskPulse.sln --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build separate synthetic UI executable
+        shell: pwsh
+        run: |
+          dotnet restore tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj --no-dependencies
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (git status --porcelain -- '**/packages.lock.json') { throw 'Dependency lock files changed.' }
+      - name: Run actual Avalonia visible synthetic UI (Windows)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          dotnet run --project tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-build --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  linux-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore pinned contracts and production dependency locks
+        run: |
+          bash scripts/restore-contracts.sh
+          dotnet restore DiskPulse.sln --locked-mode
+      - name: Build separate synthetic UI executable
+        run: |
+          dotnet restore tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj --no-dependencies
+          dotnet build tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-restore
+          if [[ -n "$(git status --porcelain -- '**/packages.lock.json')" ]]; then echo "Dependency lock files changed."; exit 1; fi
+      - name: Run actual Avalonia visible synthetic UI (Xvfb)
+        timeout-minutes: 5
+        run: |
+          command -v xvfb-run >/dev/null || { echo "GUI fixture unavailable: xvfb-run not installed"; exit 2; }
+          xvfb-run -a -s '-screen 0 2048x1152x24' dotnet run --project tests/DiskPulse.UiSmoke/DiskPulse.UiSmoke.csproj -c Release --no-build --no-restore

@@ -18,6 +18,7 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly VolumeInventoryService _inventory = new();
     private readonly VolumeAnalysisService _analysis = new();
     private readonly VolumeUsnObservationService _usn = new();
+    private readonly VolumeNtfsTreeAllocationService _treeAllocationService = new();
     private readonly ComboBox _mounts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly Button _refresh = new();
     private readonly Button _start = new();
@@ -27,6 +28,9 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly IPulseDialogService? _dialogs;
     private bool _awaitingAllocationConfirmation;
     private bool _allocationInProgress;
+    private readonly Button _treeAllocation = new();
+    private readonly TextBlock _treeAllocationResult = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.9 };
+    private bool _awaitingTreeAllocationConfirmation, _treeAllocationInProgress;
     private readonly Button _usnCapture = new(), _usnCheck = new();
     private readonly TextBlock _usnResult = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.9 };
     private VolumeUsnCheckpoint? _usnCheckpoint;
@@ -35,6 +39,7 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
     private readonly StackPanel _results = new() { Spacing = 10 };
     private readonly VolumeFileIndexPanel? _indexPanel;
+    private readonly ManualContentComparisonView? _manualComparison;
     private CancellationTokenSource? _activeRead;
     private CancellationTokenSource? _activeScan;
     private readonly RetainedOperationLifetime _lifetime = new();
@@ -114,6 +119,17 @@ public sealed class VolumeAnalysisView : UserControl
             allocation.Children.Add(_rootAllocation);
             allocation.Children.Add(_rootAllocationResult);
             content.Children.Add(Card(allocation));
+            var treeAllocation = new StackPanel { Spacing = 6 };
+            treeAllocation.Children.Add(Heading(L("Выделение обычных файлов NTFS · просмотренные каталоги", "NTFS regular-file allocation · observed directories"), 13));
+            treeAllocation.Children.Add(Note(L("Отдельный ограниченный обход метаданных выбранного локального NTFS-тома. Обычные файлы учитываются по подтверждённой идентичности в просмотренной области. Ссылки, небезопасные каталоги и особые записи пропускаются. Пределы: 100 тыс. записей, 4096 каталогов, глубина 32, до 20 секунд (системный вызов может задержать завершение). Наблюдение не атомарно. Не уникальные физические блоки, не полный размер тома.",
+                "Separate bounded metadata traversal of the selected local NTFS volume. Regular files are counted by verified identity within observed scope. Links, unsafe directories and special records are skipped. Limits: 100,000 records, 4096 directories, depth 32, up to 20 seconds (an OS call may delay completion). Observations are not atomic. Not unique physical blocks or the full volume size.")));
+            _treeAllocation.Content = L("Наблюдать выделение в просмотренных каталогах", "Observe allocation in checked directories");
+            _treeAllocation.Classes.Add("secondary-btn");
+            _treeAllocation.HorizontalAlignment = HorizontalAlignment.Left;
+            _treeAllocation.Click += (_, _) => _ = ObserveTreeAllocationAsync();
+            treeAllocation.Children.Add(_treeAllocation);
+            treeAllocation.Children.Add(_treeAllocationResult);
+            content.Children.Add(Card(treeAllocation));
             var usn = new StackPanel { Spacing = 6 };
             usn.Children.Add(Heading(L("Наблюдение журнала изменений NTFS", "NTFS change journal observation"), 13));
             usn.Children.Add(Note(L("Явный запрос к существующему журналу всего тома. Сначала установите отметку, затем проверьте интервал. Только счётчики наблюдаемых записей журнала, не число файлов; индекс не обновляется. Отметка хранится в памяти до смены тома или обновления списка.",
@@ -135,6 +151,9 @@ public sealed class VolumeAnalysisView : UserControl
         }
         if (OperatingSystem.IsWindows() && hostContext is not null)
         {
+            _manualComparison = new ManualContentComparisonView(hostContext.Dialogs, _admission);
+            _manualComparison.BusyChanged += OnIndexBusyChanged;
+            content.Children.Add(Card(_manualComparison));
             // Каталог индекса создаётся только при явном подтверждённом построении.
             // Чтение и очистка не создают новую папку и не запускают обход.
             string dataDirectory = hostContext.ModuleDataDirectory;
@@ -268,6 +287,8 @@ public sealed class VolumeAnalysisView : UserControl
             _activeScan?.Cancel();
             if (_allocationInProgress)
                 _rootAllocationResult.Text = L("Остановка наблюдения…", "Stopping observation…");
+            else if (_treeAllocationInProgress)
+                _treeAllocationResult.Text = L("Остановка наблюдения каталогов…", "Stopping directory observation…");
             else if (_usnInProgress)
                 _usnResult.Text = L("Остановка наблюдения журнала…", "Stopping journal observation…");
             else _status.Text = L("Остановка…", "Stopping…");
@@ -278,6 +299,7 @@ public sealed class VolumeAnalysisView : UserControl
             if (_updatingMounts || _activeScan is not null) return;
             _results.Children.Clear();
             _rootAllocationResult.Text = "";
+            _treeAllocationResult.Text = "";
             ResetUsnObservation();
             _preferredMount = (_mounts.SelectedItem as MountChoice)?.Path;
             _status.Text = _preferredMount is null
@@ -296,7 +318,7 @@ public sealed class VolumeAnalysisView : UserControl
         DetachedFromVisualTree += (_, _) =>
         {
             // Не отменяем начатый пользователем анализ и не сбрасываем отчёт.
-            _lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation) ? _activeScan : null);
+            _lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation || _awaitingTreeAllocationConfirmation) ? _activeScan : null);
             UpdateControls();
         };
         UpdateControls();
@@ -309,8 +331,10 @@ public sealed class VolumeAnalysisView : UserControl
         if (!_lifetime.Dispose(_activeRead, _activeScan)) return;
         _generation++;
         _indexPanel?.DisposeResources();
+        _manualComparison?.DisposeResources();
         _results.Children.Clear();
         _rootAllocationResult.Text = "";
+        _treeAllocationResult.Text = "";
         ResetUsnObservation();
         UpdateControls();
     }
@@ -368,7 +392,7 @@ public sealed class VolumeAnalysisView : UserControl
     }
 
     private MountChoice? Selected => _mounts.SelectedItem as MountChoice;
-    private bool Idle => _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true;
+    private bool Idle => _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is null && _activeRead is null && _indexPanel?.IsBusy != true && _manualComparison?.IsBusy != true;
 
     private void UpdateControls()
     {
@@ -377,6 +401,7 @@ public sealed class VolumeAnalysisView : UserControl
         _start.IsEnabled = idle && Selected is not null && _admission.CanAnalyze;
         _rootAllocation.IsEnabled = idle && OperatingSystem.IsWindows() && _dialogs is not null &&
             _admission.CanAnalyze && Selected is { } choice && IsEligibleRootAllocation(choice.Volume, choice.Path);
+        _treeAllocation.IsEnabled = _rootAllocation.IsEnabled;
         _usnCapture.IsEnabled = _rootAllocation.IsEnabled;
         _usnCheck.IsEnabled = _usnCapture.IsEnabled && _usnCheckpoint is not null;
         _admissionNotice.IsVisible = _admission.MutationActive;
@@ -384,6 +409,7 @@ public sealed class VolumeAnalysisView : UserControl
         _cancel.IsEnabled = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is { IsCancellationRequested: false };
         _progress.IsVisible = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is not null;
         _indexPanel?.BindSelection(Selected?.Volume, Selected?.Path, idle && _admission.CanAnalyze);
+        _manualComparison?.SetCanOperate(idle && _admission.CanAnalyze);
     }
 
     private void OnIndexBusyChanged() => UpdateControls();
@@ -396,6 +422,7 @@ public sealed class VolumeAnalysisView : UserControl
         _activeRead = cts;
         _results.Children.Clear();
         _rootAllocationResult.Text = "";
+        _treeAllocationResult.Text = "";
         ResetUsnObservation();
         _status.Text = L("Чтение сведений о локальных томах…", "Reading local volume metadata…");
         _updatingMounts = true;
@@ -580,6 +607,88 @@ public sealed class VolumeAnalysisView : UserControl
             "\n" + L($"Пропущенные небезопасные записи: {Count(result.SkippedUnsafeEntries)} · папки не включены: {Count(result.DirectoryEntriesNotIncluded)} · измерено: {observed}",
                 $"Skipped unsafe entries: {Count(result.SkippedUnsafeEntries)} · folders excluded: {Count(result.DirectoryEntriesNotIncluded)} · observed: {observed}") +
             "\n" + L("Не физически уникальные блоки тома, не объём освобождения при удалении.", "Not physically unique volume blocks or reclaimable bytes.");
+    }
+
+    private async Task ObserveTreeAllocationAsync()
+    {
+        if (!Idle || !OperatingSystem.IsWindows() || _dialogs is null ||
+            Selected is not { } choice || !IsEligibleRootAllocation(choice.Volume, choice.Path)) return;
+        using var admission = _admission.TryEnterAnalysis();
+        if (admission is null) return;
+        long generation = ++_generation;
+        using var cts = new CancellationTokenSource();
+        _activeScan = cts;
+        _awaitingTreeAllocationConfirmation = true;
+        _treeAllocationInProgress = true;
+        try
+        {
+            UpdateControls();
+            bool yes = await _dialogs.ConfirmAsync(L("Наблюдать выделение обычных файлов NTFS", "Observe NTFS regular-file allocation"),
+                L($"Том {choice.Path}: отдельный ограниченный обход метаданных обычных каталогов без содержимого файлов, изменений или записи индекса. Небезопасные пути пропускаются; полный результат не гарантируется. Не определяет уникальные физические блоки диска. Продолжить?",
+                  $"Volume {choice.Path}: separate bounded metadata traversal of ordinary directories, without file contents, changes or an index write. Unsafe paths are skipped; complete results are not guaranteed. This does not measure unique physical disk blocks. Continue?"),
+                L("Начать наблюдение", "Observe"), L("Отмена", "Cancel"), false, cts.Token);
+            if (!yes || !_lifetime.CanAcceptConfirmation(_activeScan, cts) || generation != _generation) return;
+            _awaitingTreeAllocationConfirmation = false;
+            _treeAllocationResult.Text = L("Чтение метаданных каталогов…", "Reading directory metadata…");
+            var result = await _treeAllocationService.ObserveAsync(choice.Volume, choice.Path,
+                explicitConsent: true, token: cts.Token);
+            if (cts.IsCancellationRequested && !_lifetime.IsDisposed &&
+                ReferenceEquals(_activeScan, cts) && generation == _generation)
+            {
+                _treeAllocationResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+                return;
+            }
+            if (!_lifetime.CanPublish(_activeScan, cts) || generation != _generation) return;
+            _treeAllocationResult.Text = FormatTreeAllocation(result);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) &&
+                generation == _generation && !_awaitingTreeAllocationConfirmation)
+                _treeAllocationResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+        }
+        catch (Exception)
+        {
+            if (_lifetime.CanPublish(_activeScan, cts) && generation == _generation)
+                _treeAllocationResult.Text = L("Наблюдаемые сведения недоступны.", "Observed allocation unavailable.");
+        }
+        finally
+        {
+            _awaitingTreeAllocationConfirmation = false;
+            _treeAllocationInProgress = false;
+            if (ReferenceEquals(_activeScan, cts)) _activeScan = null;
+            admission.Dispose();
+            UpdateControls();
+        }
+    }
+
+    /// <summary>Только сообщённое NTFS выделение и явно измеренная область.</summary>
+    public static string FormatTreeAllocation(VolumeNtfsTreeAllocationResult result)
+    {
+        if (result.Status is not (VolumeNtfsTreeAllocationStatus.Observed or VolumeNtfsTreeAllocationStatus.Partial))
+            return result.Status switch
+            {
+                VolumeNtfsTreeAllocationStatus.Cancelled => L("Наблюдение отменено.", "Observation cancelled."),
+                VolumeNtfsTreeAllocationStatus.Busy => L("Анализ уже выполняется.", "Analysis already running."),
+                VolumeNtfsTreeAllocationStatus.Unsupported => L("Поддерживаются только подтверждённые локальные корни NTFS.", "Only confirmed local NTFS roots are supported."),
+                VolumeNtfsTreeAllocationStatus.Changed => L("Том или наблюдаемая область изменились. Итог неизвестен.", "Volume or observed scope changed. Total unknown."),
+                _ => L("Сведения недоступны или принадлежность данных не подтверждена.", "Data unavailable or identity unverified.")
+            };
+        string Size(long? bytes) => bytes is >= 0 ? Capacity(bytes.Value) : "—";
+        string Count(long? count) => count?.ToString("N0") ?? "—";
+        bool complete = result.Status == VolumeNtfsTreeAllocationStatus.Observed && !result.LimitReached && result.CompleteObservedRegularFileAllocationBytes.HasValue;
+        string time = result.ObservedAtUtc is { } observed ? observed.ToLocalTime().ToString("g") : "—";
+        return L($"Выделено обычным файлам NTFS в просмотренных каталогах: {Size(complete ? result.CompleteObservedRegularFileAllocationBytes : null)}",
+            $"Allocation reported for regular NTFS files in observed directories: {Size(complete ? result.CompleteObservedRegularFileAllocationBytes : null)}") +
+            "\n" + L($"Известное выделение наблюдаемой области: {Size(result.KnownReportedAllocationBytes)} · {(complete ? "полнота в указанной области" : "неполное покрытие или неизвестный итог")}",
+                $"Known allocation within observed scope: {Size(result.KnownReportedAllocationBytes)} · {(complete ? "coverage within stated scope" : "partial coverage or unknown total")}") +
+            "\n" + L($"Файловых записей: {Count(result.FileEntries)} · подтверждённых уникальных файлов: {Count(result.ObservedUniqueFiles)} · известный размер: {Count(result.KnownAllocationFiles)} · неизвестный: {Count(result.UnknownAllocationFiles)}",
+                $"File records: {Count(result.FileEntries)} · verified distinct files: {Count(result.ObservedUniqueFiles)} · allocation known: {Count(result.KnownAllocationFiles)} · unknown: {Count(result.UnknownAllocationFiles)}") +
+            "\n" + L($"Повторы идентичности: {Count(result.RepeatedFileIdentityEntries)} · конфликты: {Count(result.IdentityConflicts)} · просмотрено каталогов: {Count(result.DirectoriesObserved)} · пропущено каталогов: {Count(result.SkippedDirectories)} · небезопасных записей: {Count(result.SkippedUnsafeEntries)}",
+                $"Repeated identities: {Count(result.RepeatedFileIdentityEntries)} · conflicts: {Count(result.IdentityConflicts)} · directories observed: {Count(result.DirectoriesObserved)} · skipped: {Count(result.SkippedDirectories)} · unsafe entries: {Count(result.SkippedUnsafeEntries)}") +
+            (result.LimitReached ? "\n" + L("Достигнут заданный предел наблюдения.", "Observation limit reached.") : "") +
+            "\n" + L($"Измерено: {time}. Не учитываются особые виды хранения, дополнительные потоки и метаданные файловой системы; не физические уникальные блоки тома и не освобождаемое место.",
+                $"Observed: {time}. Special storage, alternate streams and file-system metadata are excluded; not unique physical blocks or reclaimable bytes.");
     }
 
     private void ResetUsnObservation()

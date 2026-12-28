@@ -93,16 +93,31 @@ internal static class WindowsRootAllocationSelection
 internal static class WindowsRootDirectoryAllocation
 {
     internal static VolumeRootAllocationResult Observe(VolumeInventoryEntry selected, string selectedRoot,
-        CancellationToken token)
+        CancellationToken token) =>
+        WithVerifiedRoot(selected, selectedRoot, token,
+            (directory, guid, state) => VolumeRootAllocationResult.FromObservation(
+                WindowsNtfsDirectoryMetadataReader.ObserveFileAllocation(directory, guid, state, true, token)),
+            new VolumeRootAllocationResult(VolumeRootAllocationStatus.Unsupported),
+            new VolumeRootAllocationResult(VolumeRootAllocationStatus.Unavailable),
+            new VolumeRootAllocationResult(VolumeRootAllocationStatus.Cancelled));
+
+    /// <summary>
+    /// Единственный владелец подтверждённого GUID root directory handle.
+    /// Callback только внутренний, синхронный, не возвращает handle. Все
+    /// вызовы выполняются в ограниченном ACL/placeholder scope; root-only
+    /// и рекурсивный анализ используют одинаковые проверки.
+    /// </summary>
+    internal static TResult WithVerifiedRoot<TResult>(VolumeInventoryEntry selected, string selectedRoot,
+        CancellationToken token, Func<SafeFileHandle, string, WindowsNtfsDirectoryState, TResult> observe,
+        TResult unsupported, TResult unavailable, TResult cancelled)
     {
         if (!WindowsRootAllocationSelection.TryPlan(selected, selectedRoot, out var root, out var guid))
-            return new(VolumeRootAllocationStatus.Unsupported);
-        if (token.IsCancellationRequested) return new(VolumeRootAllocationStatus.Cancelled);
+            return unsupported;
+        if (token.IsCancellationRequested) return cancelled;
         return WindowsMetadataAclScope.Run(
             () => WindowsPlaceholderExposure.Run(
-                () => ObserveUnderOrdinaryAcl(root, guid, token),
-                new VolumeRootAllocationResult(VolumeRootAllocationStatus.Unavailable)),
-            new VolumeRootAllocationResult(VolumeRootAllocationStatus.Unavailable));
+                () => ObserveUnderOrdinaryAcl(root, guid, token, observe, unavailable, cancelled), unavailable),
+            unavailable);
     }
 
     private const uint FixedDrive = 3;
@@ -112,14 +127,15 @@ internal static class WindowsRootDirectoryAllocation
     private const uint GuidOpenedName = 1 | 8;
     private const uint FailCriticalErrors = 1;
 
-    private static VolumeRootAllocationResult ObserveUnderOrdinaryAcl(string root, string guid, CancellationToken token)
+    private static TResult ObserveUnderOrdinaryAcl<TResult>(string root, string guid, CancellationToken token,
+        Func<SafeFileHandle, string, WindowsNtfsDirectoryState, TResult> observe, TResult unavailable, TResult cancelled)
     {
-        if (!SetThreadErrorMode(FailCriticalErrors, out uint previousMode)) return new(VolumeRootAllocationStatus.Unavailable);
+        if (!SetThreadErrorMode(FailCriticalErrors, out uint previousMode)) return unavailable;
         try
         {
-            if (token.IsCancellationRequested) return new(VolumeRootAllocationStatus.Cancelled);
-            if (!MatchLiveMount(root, guid)) return new(VolumeRootAllocationStatus.Unavailable);
-            if (!WindowsMetadataAclScope.CurrentTokenExcludesBackupRestore()) return new(VolumeRootAllocationStatus.Unavailable);
+            if (token.IsCancellationRequested) return cancelled;
+            if (!MatchLiveMount(root, guid)) return unavailable;
+            if (!WindowsMetadataAclScope.CurrentTokenExcludesBackupRestore()) return unavailable;
             // Хвостовой '\' обязателен: это файловый каталог, не raw volume.
             using var directory = CreateFileW(guid, ReadDirectoryMetadata,
                 FileShare.Read | FileShare.Write | FileShare.Delete, IntPtr.Zero,
@@ -127,12 +143,12 @@ internal static class WindowsRootDirectoryAllocation
             if (directory.IsInvalid || !VerifyExactRoot(directory, guid) ||
                 !WindowsNtfsDirectoryMetadataReader.TryReadVerifiedState(directory, guid, out var state) ||
                 (state.Attributes & (0x200u | 0x800u | 0x4000u)) != 0 ||
-                !MatchLiveMount(root, guid)) return new(VolumeRootAllocationStatus.Unavailable);
-            var result = WindowsNtfsDirectoryMetadataReader.ObserveFileAllocation(directory, guid, state, true, token);
-            if (token.IsCancellationRequested) return new(VolumeRootAllocationStatus.Cancelled);
+                !MatchLiveMount(root, guid)) return unavailable;
+            var result = observe(directory, guid, state);
+            if (token.IsCancellationRequested) return cancelled;
             if (!MatchLiveMount(root, guid) || !VerifyExactRoot(directory, guid))
-                return new(VolumeRootAllocationStatus.Unavailable);
-            return VolumeRootAllocationResult.FromObservation(result);
+                return unavailable;
+            return result;
         }
         finally { _ = SetThreadErrorMode(previousMode, out _); }
     }
