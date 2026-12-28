@@ -624,7 +624,7 @@ public sealed class VolumeInventoryView : UserControl
         }
     }
 
-    internal static string FormatWindowsDiagnostics(WindowsDiskTemperatureObservation result)
+    public static string FormatWindowsDiagnostics(WindowsDiskTemperatureObservation result)
     {
         if (result.Status != WindowsDiskTemperatureStatus.Observed)
             return L("Диагностика недоступна или принадлежность данных не подтверждена. SMART: —",
