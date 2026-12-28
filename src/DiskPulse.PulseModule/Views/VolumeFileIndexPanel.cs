@@ -29,7 +29,18 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Func<CancellationToken, Task<string>> _clear;
     private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> _pinBaseline;
     private readonly Func<VolumeInventoryEntry, string, int, CancellationToken, Task<VolumeFileIndexComparison>> _compareBaseline;
-    private readonly Button _pin = new(), _compare = new();
+    private readonly Button _pin = new(), _compare = new(), _folderHistoryOpen = new(), _folderHistoryRecord = new();
+    private readonly Func<VolumeInventoryEntry, string, string, CancellationToken, Task<VolumeFolderHistoryResult>> _readFolderHistory;
+    private readonly Func<VolumeInventoryEntry, string, string, VolumeFileIndexDescriptor, VolumeFolderHistorySettings, CancellationToken, Task<VolumeFolderHistoryResult>> _recordFolderHistory;
+    private readonly ComboBox _folderRetentionDays = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox _folderMaxPoints = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private static readonly int[] FolderRetentionChoices = [7, 30, 90];
+    private static readonly int[] FolderPointChoices = [128, 512, 1024];
+    private ComboBox? _historyPicker;
+    private sealed record HistoryFolderChoice(string Path, string Label)
+    {
+        public override string ToString() => Label;
+    }
     private readonly ComboBox _baselineAge = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private static readonly int[] BaselineAgeDays = [7, 30, 90];
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
@@ -78,7 +89,9 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
         Func<CancellationToken, Task<string>> clear,
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> pinBaseline,
-        Func<VolumeInventoryEntry, string, int, CancellationToken, Task<VolumeFileIndexComparison>> compareBaseline)
+        Func<VolumeInventoryEntry, string, int, CancellationToken, Task<VolumeFileIndexComparison>> compareBaseline,
+        Func<VolumeInventoryEntry, string, string, CancellationToken, Task<VolumeFolderHistoryResult>> readFolderHistory,
+        Func<VolumeInventoryEntry, string, string, VolumeFileIndexDescriptor, VolumeFolderHistorySettings, CancellationToken, Task<VolumeFolderHistoryResult>> recordFolderHistory)
     {
         _dialogs = dialogs;
         _admission = admission;
@@ -93,6 +106,16 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _clear = clear;
         _pinBaseline = pinBaseline;
         _compareBaseline = compareBaseline;
+        _readFolderHistory = readFolderHistory;
+        _recordFolderHistory = recordFolderHistory;
+        _folderHistoryOpen.Content = L("История папок", "Folder history");
+        _folderHistoryRecord.Content = L("Записать точку выбранной папки", "Record selected folder observation");
+        _folderRetentionDays.ItemsSource = FolderRetentionChoices.Select(days => L($"{days} дней", $"{days} days")).ToArray();
+        _folderRetentionDays.SelectedIndex = 1;
+        _folderMaxPoints.ItemsSource = FolderPointChoices.Select(points => L($"{points:N0} точек", $"{points:N0} points")).ToArray();
+        _folderMaxPoints.SelectedIndex = 1;
+        Avalonia.Automation.AutomationProperties.SetName(_folderRetentionDays, L("Срок хранения истории папок", "Folder history retention"));
+        Avalonia.Automation.AutomationProperties.SetName(_folderMaxPoints, L("Предел точек всей истории папок", "Total folder history point limit"));
         _pin.Content = L("Закрепить эталон", "Pin baseline");
         _compare.Content = L("Сравнить с эталоном", "Compare with baseline");
         _baselineAge.ItemsSource = BaselineAgeDays.Select(days => L($"{days} дней", $"{days} days")).ToArray();
@@ -122,7 +145,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Avalonia.Automation.AutomationProperties.SetName(_searchFilter,
             L("Фильтр записей снимка", "Snapshot record filter"));
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest, _categoryGroups, _pin, _compare })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest, _categoryGroups, _pin, _compare, _folderHistoryOpen, _folderHistoryRecord })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -141,6 +164,21 @@ internal sealed class VolumeFileIndexPanel : UserControl
         queryBar.Children.Add(queryActions);
         _folderNavigation.Children.Add(_folderText);
         _folderNavigation.Children.Add(_up);
+        var historyRecord = new Expander
+        {
+            Header = L("Сохранить наблюдение папки", "Save folder observation"),
+            IsExpanded = false, HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
+        var historyRecordContent = new StackPanel { Spacing = 3 };
+        historyRecordContent.Children.Add(Note(L("Одна числовая точка из уже сохранённого снимка, без обхода диска. Пределы применяются ко всей локальной истории при подтверждённой записи.",
+            "One numerical point from the saved snapshot, no new disk scan. Limits apply to all local history on confirmed recording.")));
+        historyRecordContent.Children.Add(Note(L("Срок хранения", "Retention period")));
+        historyRecordContent.Children.Add(_folderRetentionDays);
+        historyRecordContent.Children.Add(Note(L("Предел точек по всем томам и папкам (файл до 2 МиБ)", "Point limit across all volumes and folders (file up to 2 MiB)")));
+        historyRecordContent.Children.Add(_folderMaxPoints);
+        historyRecordContent.Children.Add(_folderHistoryRecord);
+        historyRecord.Content = historyRecordContent;
+        _folderNavigation.Children.Add(historyRecord);
         var pages = new WrapPanel { Orientation = Orientation.Horizontal };
         pages.Children.Add(_previous);
         pages.Children.Add(_next);
@@ -160,6 +198,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         var historyActions = new WrapPanel { Orientation = Orientation.Horizontal };
         historyActions.Children.Add(_pin);
         historyActions.Children.Add(_compare);
+        historyActions.Children.Add(_folderHistoryOpen);
         content.Children.Add(Note(L("История снимков: закрепите текущий эталон, обновите снимок и сравните. Сравнение не сканирует диск и не читает содержимое файлов. Старый эталон хранится до явной замены или очистки.",
             "Snapshot history: pin the current baseline, refresh the snapshot and compare. Comparison neither scans the disk nor reads file contents. The old baseline is retained until explicit replacement or clearing.")));
         content.Children.Add(Note(L("Максимальная давность эталона для сравнения", "Maximum baseline age for comparison")));
@@ -186,6 +225,10 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _build.Click += (_, _) => _ = CreateSnapshotAsync();
         _pin.Click += (_, _) => _ = PinBaselineAsync();
         _compare.Click += (_, _) => _ = CompareBaselineAsync();
+        _folderHistoryOpen.Click += (_, _) => _ = ShowFolderHistoryAsync(_browseMode ? _folder : "");
+        _folderHistoryRecord.Click += (_, _) => _ = RecordFolderHistoryAsync();
+        _folderRetentionDays.SelectionChanged += (_, _) => UpdateControls();
+        _folderMaxPoints.SelectionChanged += (_, _) => UpdateControls();
         _baselineAge.SelectionChanged += (_, _) => UpdateControls();
         _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
         _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
@@ -279,6 +322,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
     {
         _preset.IsEnabled = CanSelect;
         _pin.IsEnabled = CanSelect;
+        _folderHistoryOpen.IsEnabled = CanSelect;
+        _folderRetentionDays.IsEnabled = CanSelect && _browseMode && _descriptor is not null;
+        _folderMaxPoints.IsEnabled = _folderRetentionDays.IsEnabled;
+        _folderHistoryRecord.IsEnabled = _folderRetentionDays.IsEnabled &&
+            _folderRetentionDays.SelectedIndex >= 0 && _folderRetentionDays.SelectedIndex < FolderRetentionChoices.Length &&
+            _folderMaxPoints.SelectedIndex >= 0 && _folderMaxPoints.SelectedIndex < FolderPointChoices.Length;
+        if (_historyPicker is not null) _historyPicker.IsEnabled = CanSelect;
         _baselineAge.IsEnabled = CanSelect;
         _compare.IsEnabled = CanSelect && _baselineAge.SelectedIndex >= 0 && _baselineAge.SelectedIndex < BaselineAgeDays.Length;
         _build.IsEnabled = CanSelect && VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not null;
@@ -353,6 +403,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private void ResetResults()
     {
         _descriptor = null;
+        _historyPicker = null;
         _browseMap = null;
         _browseMode = false;
         _sameSize = null;
@@ -452,6 +503,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
                 $"All observed file records: {result.Categories.Sum(c => c.ObservedFiles):N0}. One file path record per category by name/path. Logical sizes; not physical allocation or deletion advice.");
             if (!snapshot.Complete)
                 _range.Text += "\n" + L("Неполный снимок: другие файлы могли быть пропущены.", "Partial snapshot: other files may have been missed.");
+            _rows.Children.Add(VolumeIndexReviewAdviceView.Create(result, category => _ = ReadCategoryAsync(0, category, snapshot)));
             foreach (var category in result.Categories)
             {
                 string bytes = category.KnownLogicalFiles == 0 ? "—" :
@@ -910,6 +962,96 @@ internal sealed class VolumeFileIndexPanel : UserControl
         finally { End(cts); }
     }
 
+    private async Task ShowFolderHistoryAsync(string folder)
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount ||
+            !VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var key)) return;
+        if (Begin() is not { } cts) return;
+        try
+        {
+            ResetResults();
+            _status.Text = L("Чтение сохранённых наблюдений…", "Reading saved observations…");
+            var result = await _readFolderHistory(volume, mount, folder, cts.Token);
+            if (!CanPublish(cts)) return;
+            RenderFolderHistory(result, key, folder, false);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task RecordFolderHistoryAsync()
+    {
+        if (!CanSelect || !_browseMode || _descriptor is not { } snapshot ||
+            _volume is not { } volume || _mount is not { } mount ||
+            !VolumeCapacityHistoryService.TryGetVolumeKey(volume, out var key) ||
+            _folderRetentionDays.SelectedIndex < 0 || _folderRetentionDays.SelectedIndex >= FolderRetentionChoices.Length ||
+            _folderMaxPoints.SelectedIndex < 0 || _folderMaxPoints.SelectedIndex >= FolderPointChoices.Length) return;
+        string folder = _folder;
+        var settings = new VolumeFolderHistorySettings(FolderRetentionChoices[_folderRetentionDays.SelectedIndex],
+            FolderPointChoices[_folderMaxPoints.SelectedIndex]);
+        if (Begin(awaitingConfirmation: true) is not { } cts) return;
+        try
+        {
+            bool yes = await _dialogs.ConfirmAsync(L("Записать локальное наблюдение папки", "Record local folder observation"),
+                L($"Сохраняются относительный путь папки, дата снимка, числовые итоги и неполнота. Срок {settings.RetentionDays} дней, до {settings.MaximumPoints} точек и 2 МиБ для всей истории; старые точки за этими пределами удалятся при успешной записи. Снимки и пользовательские файлы не удаляются. Нового обхода нет.",
+                  $"Retains relative folder path, snapshot date, numeric totals and coverage. {settings.RetentionDays} days, up to {settings.MaximumPoints} points and 2 MiB for all history; old points beyond these limits are removed on successful recording. Snapshots and user files are not deleted. No new scan."),
+                L("Записать точку", "Record observation"), L("Отмена", "Cancel"), false, cts.Token);
+            if (!AcceptConfirmation(yes, cts)) return;
+            ResetResults();
+            _status.Text = L("Проверка снимка и локальная запись наблюдения…", "Validating snapshot and recording observation locally…");
+            var result = await _recordFolderHistory(volume, mount, folder, snapshot, settings, cts.Token);
+            if (!CanPublish(cts)) return;
+            RenderFolderHistory(result, key, folder, true);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private void RenderFolderHistory(VolumeFolderHistoryResult result, string volumeKey, string folder, bool record)
+    {
+        _status.Text = result.Status switch
+        {
+            VolumeFileIndexStatus.AvailableComplete or VolumeFileIndexStatus.AvailablePartial =>
+                record ? (result.Recorded ? L("Наблюдение записано локально.", "Observation recorded locally.")
+                    : L("Точка уже сохранена. Пределы хранения применены.", "Observation already saved. Retention applied."))
+                    : L("Показана локальная история.", "Showing local history."),
+            VolumeFileIndexStatus.Empty => L("Сохранённых наблюдений нет.", "No stored observations."),
+            VolumeFileIndexStatus.SnapshotChanged =>
+                L("Снимок изменился, устарел или нарушен порядок дат. Старые наблюдения не заменены.",
+                    "Snapshot changed, expired or timestamps are out of order. Previous observations were not replaced."),
+            _ => StatusText(result.Status)
+        };
+        if (result.Status is not (VolumeFileIndexStatus.AvailableComplete or VolumeFileIndexStatus.AvailablePartial or VolumeFileIndexStatus.Empty))
+            return;
+        if (result.Settings is { } settings)
+        {
+            _folderRetentionDays.SelectedIndex = Array.IndexOf(FolderRetentionChoices, settings.RetentionDays);
+            _folderMaxPoints.SelectedIndex = Array.IndexOf(FolderPointChoices, settings.MaximumPoints);
+        }
+        // Можно открыть сохранённую папку, которой уже нет в текущем снимке.
+        var choices = (result.AvailableFolders ?? []).Append(folder).Distinct(StringComparer.Ordinal)
+            .OrderBy(x => x, StringComparer.Ordinal).Select(path => new HistoryFolderChoice(path,
+                path.Length == 0 ? L("Корень тома", "Volume root") : path)).ToArray();
+        var picker = new ComboBox
+        {
+            ItemsSource = choices, SelectedIndex = Array.FindIndex(choices, choice => choice.Path == folder),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        Avalonia.Automation.AutomationProperties.SetName(picker, L("Сохранённые папки", "Saved folders"));
+        _historyPicker = picker;
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (ReferenceEquals(_historyPicker, picker) && CanSelect &&
+                picker.SelectedItem is HistoryFolderChoice choice && choice.Path != folder)
+                _ = ShowFolderHistoryAsync(choice.Path);
+        };
+        _rows.Children.Add(Note(L("Сохранённые папки выбранного тома", "Saved folders on selected volume")));
+        _rows.Children.Add(picker);
+        _rows.Children.Add(VolumeFolderHistoryView.Create(result, volumeKey, folder));
+    }
+
     private async Task ClearSnapshotAsync()
     {
         if (!Ready) return;
@@ -917,8 +1059,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
         try
         {
             bool yes = await _dialogs.ConfirmAsync(L("Удалить локальный снимок", "Clear local snapshot"),
-                L("Будут удалены только сохранённый индекс DiskPulse, закреплённый эталон и их временные файлы, не файлы на томах. Это нельзя отменить.",
-                  "Only the DiskPulse saved index, pinned baseline and their temporary files will be removed, not files on volumes. This cannot be undone."),
+                L("Будут удалены только сохранённый индекс DiskPulse, закреплённый эталон, история папок и их временные файлы, не файлы на томах. Это нельзя отменить.",
+                  "Only the DiskPulse saved index, pinned baseline, folder history and their temporary files will be removed, not files on volumes. This cannot be undone."),
                 L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), true, cts.Token);
             if (!AcceptConfirmation(yes, cts)) return;
             ResetResults();

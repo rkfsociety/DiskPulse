@@ -242,6 +242,45 @@ public sealed class WindowsDiskTemperatureServiceTests
         Assert.Equal(0, fake.PredictReads);
     }
     
+    [Fact]
+    public void VolumeDirtyFlag_UsesOnlyExpectedBitsAndExactSize()
+    {
+        var data = new byte[4];
+        Assert.Equal<bool?>(false, WindowsDiskTemperatureService.ParseDirtyFlag(data));
+        data[0] = 1;
+        Assert.Equal<bool?>(true, WindowsDiskTemperatureService.ParseDirtyFlag(data));
+        data[0] = 2;
+        Assert.Null(WindowsDiskTemperatureService.ParseDirtyFlag(data));
+        Assert.Null(WindowsDiskTemperatureService.ParseDirtyFlag(data.AsSpan(0, 3)));
+        Assert.Null(WindowsDiskTemperatureService.ParseDirtyFlag(new byte[5]));
+    }
+
+    [Fact]
+    public void VolumeDirtyFlag_RechecksBothMountedVolumeAliasAndSerial()
+    {
+        var source = new Source { Dirty = true, VolumeSerial = 42 };
+        var observed = WindowsDiskTemperatureService.ReadVolumeStateFromSource(VolumeId, source);
+        Assert.Equal<bool?>(true, observed.Dirty);
+        Assert.Equal(1, source.DirtyReads);
+        Assert.Equal(2, source.Closed);
+        Assert.Empty(source.OpenedDisks);
+
+        source = new Source { Dirty = false, VolumeSerial = 42 };
+        Assert.Equal<bool?>(false, WindowsDiskTemperatureService.ReadVolumeStateFromSource(VolumeId, source).Dirty);
+        source = new Source { Dirty = true, VolumeSerial = 42, ChangeVolumeSerialOnFreshOpen = true };
+        Assert.Null(WindowsDiskTemperatureService.ReadVolumeStateFromSource(VolumeId, source).Dirty);
+        source = new Source { Dirty = true, VolumeSerial = 42, ChangeExtentsAfterDirty = true };
+        Assert.Null(WindowsDiskTemperatureService.ReadVolumeStateFromSource(VolumeId, source).Dirty);
+        source = new Source { Dirty = true, VolumeSerial = null };
+        Assert.Null(WindowsDiskTemperatureService.ReadVolumeStateFromSource(VolumeId, source).Dirty);
+        Assert.Equal(0, source.DirtyReads);
+        source = new Source { Dirty = true, VolumeSerial = 42 };
+        Assert.Null(WindowsDiskTemperatureService.ReadVolumeStateFromSource(@"\\server\share", source).Dirty);
+        Assert.Equal(0, source.DirtyReads);
+        Assert.Null(WindowsDiskTemperatureService.ReadVolumeStateFromSource(@"C:\", source).Dirty);
+        Assert.Equal(0, source.DirtyReads);
+    }
+
     private static WindowsDiskTemperatureObservation Read(Source fake) =>
         WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake);
 
@@ -254,23 +293,35 @@ public sealed class WindowsDiskTemperatureServiceTests
         public WindowsNvmeHealth? Health { get; set; }
         public bool Page83 { get; set; }
         public bool? Predict { get; set; }
+        public bool? Dirty { get; set; }
+        public uint? VolumeSerial { get; set; }
+        public int DirtyReads { get; private set; }
+        public bool ChangeExtentsAfterDirty { get; set; }
+        public bool ChangeVolumeSerialOnFreshOpen { get; set; }
+        public int OpenedVolumes { get; private set; }
         public int PredictReads { get; private set; }
         public int HealthReads { get; private set; }
         public List<uint> OpenedDisks { get; } = [];
         public int Closed { get; private set; }
         public int TemperatureReads { get; private set; }
-        public IWindowsTemperatureVolume? OpenVolume(string id) =>
-            id == VolumeId ? new Volume(this) : null;
+        public IWindowsTemperatureVolume? OpenVolume(string id)
+        {
+            if (id != VolumeId) return null;
+            OpenedVolumes++;
+            return new Volume(this, ChangeVolumeSerialOnFreshOpen && OpenedVolumes > 1 ? 99u : VolumeSerial);
+        }
         public IWindowsTemperatureDisk? OpenDisk(uint number)
         {
             OpenedDisks.Add(number);
             return new Disk(this, number, ChangeIdentityOnFreshOpen && OpenedDisks.Count > 1 ? Guid.NewGuid() : DeviceId);
         }
 
-        private sealed class Volume(Source source) : IWindowsTemperatureVolume
+        private sealed class Volume(Source source, uint? serial) : IWindowsTemperatureVolume
         {
             public WindowsTemperatureExtent[]? ReadExtents() =>
-                [new(DiskNumber, source.ChangeExtentsAfterTemperature && source.TemperatureReads > 0 ? 8192 : 4096, 4096)];
+                [new(DiskNumber, (source.ChangeExtentsAfterTemperature && source.TemperatureReads > 0 || source.ChangeExtentsAfterDirty && source.DirtyReads > 0) ? 8192 : 4096, 4096)];
+            public uint? ReadFileSystemSerial() => serial;
+            public bool? ReadDirty() { source.DirtyReads++; return source.Dirty; }
             public void Dispose() => source.Closed++;
         }
 

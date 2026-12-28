@@ -303,12 +303,12 @@ public sealed partial class VolumeFileIndexService
 
             // Validate every existing candidate before deleting anything. Never touch
             // symlinks, directories, unknown/foreign files, or the coordination file.
-            var candidates = new List<string>(4);
-            foreach (var path in new[] { PrimaryPath, PendingPath, BaselinePath, BaselinePendingPath })
+            var candidates = new List<string>(6);
+            foreach (var path in new[] { PrimaryPath, PendingPath, BaselinePath, BaselinePendingPath, FolderHistoryPath, FolderHistoryPendingPath })
             {
                 var state = PathState(path);
                 if (state == FileState.Missing) continue;
-                if (state != FileState.Regular || !RecognizableIndex(path))
+                if (state != FileState.Regular || !RecognizableOwnedData(path, token))
                     return new(VolumeFileIndexStatus.RecoveryRequired);
                 candidates.Add(path);
             }
@@ -316,7 +316,7 @@ public sealed partial class VolumeFileIndexService
             foreach (var path in candidates)
             {
                 token.ThrowIfCancellationRequested();
-                if (!IsSafeDirectory() || PathState(path) != FileState.Regular || !RecognizableIndex(path))
+                if (!IsSafeDirectory() || PathState(path) != FileState.Regular || !RecognizableOwnedData(path, token))
                     return new(deleted > 0 ? VolumeFileIndexStatus.ClearPartial : VolumeFileIndexStatus.RecoveryRequired);
                 File.Delete(path);
                 deleted++;
@@ -333,6 +333,9 @@ public sealed partial class VolumeFileIndexService
         }
         finally { lease?.Dispose(); }
     }
+
+    private bool RecognizableOwnedData(string path, CancellationToken token) =>
+        path == FolderHistoryPath || path == FolderHistoryPendingPath ? RecognizableFolderHistory(path, token) : RecognizableIndex(path);
 
     private static bool RecognizableIndex(string path)
     {

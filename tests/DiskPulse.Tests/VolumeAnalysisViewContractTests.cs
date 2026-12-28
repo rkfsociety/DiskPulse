@@ -147,6 +147,24 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("_clearIndex.Click += (_, _) => _ = ClearSnapshotAsync()", panel);
         Assert.Contains("_pin.Click += (_, _) => _ = PinBaselineAsync()", panel);
         Assert.Contains("_compare.Click += (_, _) => _ = CompareBaselineAsync()", panel);
+        Assert.Contains("_folderHistoryOpen.Click += (_, _) => _ = ShowFolderHistoryAsync", panel);
+        Assert.Contains("_folderHistoryRecord.Click += (_, _) => _ = RecordFolderHistoryAsync()", panel);
+        Assert.Contains("ReadFolderHistoryVolumeAsync(volume, mount, folder, ct)", source);
+        Assert.Contains("RecordFolderHistoryVolumeAsync(volume, mount, folder, snapshot, settings, confirmed: true", source);
+        int historyRead = panel.IndexOf("private async Task ShowFolderHistoryAsync(", StringComparison.Ordinal);
+        int historyRecord = panel.IndexOf("private async Task RecordFolderHistoryAsync()", StringComparison.Ordinal);
+        int historyRender = panel.IndexOf("private void RenderFolderHistory(", StringComparison.Ordinal);
+        Assert.True(historyRead > 0 && historyRecord > historyRead && historyRender > historyRecord);
+        string recordOperation = panel[historyRecord..historyRender];
+        Assert.Contains("_dialogs.ConfirmAsync", recordOperation);
+        Assert.Contains("AcceptConfirmation(yes, cts)", recordOperation);
+        Assert.Contains("_recordFolderHistory(volume, mount, folder, snapshot, settings, cts.Token)", recordOperation);
+        Assert.Contains("CanPublish(cts)", recordOperation);
+        Assert.DoesNotContain("_save(", recordOperation);
+        Assert.DoesNotContain("_save(", panel[historyRead..historyRecord]);
+        Assert.Contains("VolumeFolderHistoryView.Create(result, volumeKey, folder)", panel);
+        Assert.Contains("VolumeIndexReviewAdviceView.Create(result, category => _ = ReadCategoryAsync(0, category, snapshot))", panel);
+
         Assert.Contains("PinBaselineVolumeAsync(volume, mount, confirmed: true", source);
         Assert.Contains("CompareBaselineVolumeAsync(volume, mount, ageDays, ct)", source);
         int comparisonStart = panel.IndexOf("private async Task CompareBaselineAsync()", StringComparison.Ordinal);
@@ -292,6 +310,51 @@ public sealed class VolumeAnalysisViewContractTests
     }
 
     [Fact]
+    public void UsnFormatterDoesNotExposeCountsOnIncompleteOrUnchangedIntervals()
+    {
+        var injected = new VolumeUsnObservedCounts(666, 555, 444, 333, 222, 111);
+        string incomplete = VolumeAnalysisView.FormatUsnObservation(
+            new(VolumeUsnObservationStatus.AdvancedIncomplete) { Counts = injected }, null);
+        string unchanged = VolumeAnalysisView.FormatUsnObservation(
+            new(VolumeUsnObservationStatus.CursorUnchanged) { Counts = injected }, null);
+        Assert.DoesNotContain("666", incomplete);
+        Assert.DoesNotContain("666", unchanged);
+        string advanced = VolumeAnalysisView.FormatUsnObservation(
+            new(VolumeUsnObservationStatus.Advanced) { Counts = new(7, 1, 2, 3, 4, 5), MoreRecentEventsPossible = true }, null);
+        Assert.Contains("7", advanced);
+        Assert.Contains("5", advanced);
+        Assert.DoesNotContain("666", advanced);
+    }
+
+    [Fact]
+    public void UsnUiUsesExplicitSessionCheckpointOnlyAndNeverUpdatesIndex()
+    {
+        string source = Source();
+        Assert.Contains("_usnCapture.Click += (_, _) => _ = ObserveUsnAsync(check: false)", source);
+        Assert.Contains("_usnCheck.Click += (_, _) => _ = ObserveUsnAsync(check: true)", source);
+        Assert.Contains("_usnCheck.IsEnabled = _usnCapture.IsEnabled && _usnCheckpoint is not null", source);
+        int start = source.IndexOf("private async Task ObserveUsnAsync(", StringComparison.Ordinal);
+        int format = source.IndexOf("public static string FormatUsnObservation(", StringComparison.Ordinal);
+        Assert.True(start > 0 && format > start);
+        string operation = source[start..format];
+        Assert.Contains("_dialogs.ConfirmAsync", operation);
+        Assert.Contains("_lifetime.CanAcceptConfirmation(_activeScan, cts)", operation);
+        Assert.Contains("_admission.TryEnterAnalysis()", operation);
+        Assert.Contains("_usn.CaptureAsync(choice.Volume, choice.Path, explicitConsent: true, token: cts.Token)", operation);
+        Assert.Contains("_usn.CheckAsync(choice.Volume, choice.Path, checkpoint!, explicitConsent: true, token: cts.Token)", operation);
+        Assert.Contains("VolumeUsnObservationStatus.CheckpointInvalid", operation);
+        Assert.Contains("_usnCheckpoint = null", operation);
+        Assert.DoesNotContain("BuildFromVolumeAsync", operation);
+        Assert.DoesNotContain("AnalyzeAsync", operation);
+        Assert.DoesNotContain("_usn.CaptureAsync", source[..start]);
+        Assert.DoesNotContain("_usn.CheckAsync", source[..start]);
+        Assert.Contains("ResetUsnObservation()", source);
+        Assert.Contains("This does not prove that files are unchanged.", source);
+        Assert.Contains("Not a count of distinct files; reasons may overlap.", source);
+        Assert.Contains("counts are unknown", source);
+    }
+
+    [Fact]
     public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
     {
         string source = Source();
@@ -318,7 +381,7 @@ public sealed class VolumeAnalysisViewContractTests
         int dispose = source.IndexOf("public void DisposeResources()", StringComparison.Ordinal);
         Assert.True(detach > 0 && dispose > detach);
         string hidden = source[detach..dispose];
-        Assert.Contains("_lifetime.Detach(_awaitingAllocationConfirmation ? _activeScan : null);", hidden);
+        Assert.Contains("_lifetime.Detach((_awaitingAllocationConfirmation || _awaitingUsnConfirmation) ? _activeScan : null);", hidden);
         Assert.DoesNotContain(".Cancel()", hidden);
         Assert.DoesNotContain("_results.Children.Clear()", hidden);
         Assert.DoesNotContain("ReloadVolumesAsync()", hidden);

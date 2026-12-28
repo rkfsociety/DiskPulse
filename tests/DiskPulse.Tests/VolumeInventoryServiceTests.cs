@@ -91,6 +91,34 @@ public sealed class VolumeInventoryServiceTests
         Assert.False(VolumeInventoryService.CanProbeLinuxMount(new("5", "/mnt/stack", "ext4", "/dev/sda1", true)));
     }
 
+    [Theory]
+    [InlineData(true, 0x80000, true)]
+    [InlineData(true, 0, false)]
+    [InlineData(false, 0x80000, null)]
+    public void WindowsReadOnlyUsesOnlySuccessfulFlag(bool observed, int flags, bool? expected) =>
+        Assert.Equal(expected, VolumeInventoryService.WindowsReadOnlyFlag(observed, (uint)flags));
+
+    [Theory]
+    [InlineData("ro,nosuid", "rw", true)]
+    [InlineData("rw", "ro,errors=remount-ro", true)]
+    [InlineData("rw", "rw", false)]
+    [InlineData("ro,rw", "rw", null)]
+    [InlineData("noexec", "rw", null)]
+    [InlineData("rw", "unknown", null)]
+    public void LinuxReadOnlyUsesBothExplicitMountAndSuperblockFlags(string mount, string super, bool? expected) =>
+        Assert.Equal(expected, VolumeInventoryService.ParseLinuxReadOnly(mount, super));
+
+    [Fact]
+    public void LinuxStackedConflictingModeDoesNotGuessWritable()
+    {
+        var mount = Assert.Single(VolumeInventoryService.ParseLinuxMountInfo(
+            ["21 1 8:2 / /mnt/data ro - ext4 /dev/sda2 rw",
+             "22 1 8:2 / /mnt/data rw - ext4 /dev/sda2 rw"]));
+        Assert.True(mount.Ambiguous);
+        Assert.Null(mount.ReadOnly);
+        Assert.False(VolumeInventoryService.CanProbeLinuxMount(mount));
+    }
+
     [Fact]
     public void ACancelledInventoryNeverStarts()
     {

@@ -23,6 +23,8 @@ public sealed record WindowsDiskTemperatureObservation(uint DiskNumber, WindowsD
     public bool? PredictFailure { get; init; }
 }
 
+public sealed record WindowsVolumeStateObservation(bool? Dirty, DateTimeOffset ObservedAtUtc);
+
 public sealed class WindowsDiskTemperatureService
 {
     internal const int MaximumSensors = 64;
@@ -51,6 +53,50 @@ public sealed class WindowsDiskTemperatureService
             try { return ReadFromSource(volumeId, selectedDiskNumber, new WindowsNativeTemperatureSource(), cancellationToken, includeHealth); }
             finally { WindowsNativeTemperatureSource.SetThreadErrorMode(oldMode, out _); }
         }, cancellationToken);
+
+    /// <summary>Отдельно проверяет флаг dirty логического тома, не запускает проверку/ремонт ФС.</summary>
+    public Task<WindowsVolumeStateObservation> ReadVolumeStateAsync(string? volumeId, CancellationToken token = default) =>
+        Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10) ||
+                !WindowsNativeTemperatureSource.SetThreadErrorMode(1, out uint oldMode))
+                return new WindowsVolumeStateObservation(null, DateTimeOffset.UtcNow);
+            try { return ReadVolumeStateFromSource(volumeId, new WindowsNativeTemperatureSource(), token); }
+            finally { WindowsNativeTemperatureSource.SetThreadErrorMode(oldMode, out _); }
+        }, token);
+
+    internal static WindowsVolumeStateObservation ReadVolumeStateFromSource(string? volumeId,
+        IWindowsTemperatureSource source, CancellationToken token = default)
+    {
+        WindowsVolumeStateObservation UnknownState() => new(null, DateTimeOffset.UtcNow);
+        token.ThrowIfCancellationRequested();
+        if (!WindowsVolumeDiskMappingService.TryNormalizeVolumeId(volumeId, out var canonical)) return UnknownState();
+        using var volume = source.OpenVolume(canonical);
+        token.ThrowIfCancellationRequested();
+        var extents = volume?.ReadExtents();
+        var serial = volume?.ReadFileSystemSerial();
+        if (extents is null || extents.Length == 0 || serial is null || serial == 0) return UnknownState();
+        token.ThrowIfCancellationRequested();
+        var dirty = volume!.ReadDirty();
+        var measured = DateTimeOffset.UtcNow;
+        token.ThrowIfCancellationRequested();
+        if (!dirty.HasValue || volume.ReadFileSystemSerial() != serial || !SameExtents(extents, volume.ReadExtents()))
+            return UnknownState();
+        using var fresh = source.OpenVolume(canonical);
+        if (fresh is null || fresh.ReadFileSystemSerial() != serial || !SameExtents(extents, fresh.ReadExtents()) ||
+            volume.ReadFileSystemSerial() != serial || !SameExtents(extents, volume.ReadExtents()))
+            return UnknownState();
+        token.ThrowIfCancellationRequested();
+        return new(dirty, measured);
+    }
+
+    internal static bool? ParseDirtyFlag(ReadOnlySpan<byte> data)
+    {
+        if (data.Length != 4) return null;
+        uint flags = BinaryPrimitives.ReadUInt32LittleEndian(data);
+        return (flags & 1u) != 0 ? true : flags == 0 ? false : null;
+    }
 
     internal static WindowsDiskTemperatureObservation ReadFromSource(string? volumeId, uint selectedDiskNumber,
         IWindowsTemperatureSource source, CancellationToken token = default, bool includeHealth = false)
@@ -231,6 +277,8 @@ internal interface IWindowsTemperatureSource
 internal interface IWindowsTemperatureVolume : IDisposable
 {
     WindowsTemperatureExtent[]? ReadExtents();
+    uint? ReadFileSystemSerial() => null;
+    bool? ReadDirty() => null;
 }
 internal interface IWindowsTemperatureDisk : IDisposable
 {
@@ -245,6 +293,7 @@ internal interface IWindowsTemperatureDisk : IDisposable
 internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
 {
     private const uint IoctlExtents = 0x00560000;
+    private const uint FsctlIsVolumeDirty = 0x00090078; // function 30, FILE_ANY_ACCESS
     private const uint IoctlQueryProperty = 0x002D1400;
     private const uint IoctlDeviceNumberEx = 0x002D1084;
     private const uint IoctlPredictFailure = 0x002D1100; // 0x0440, METHOD_BUFFERED, FILE_ANY_ACCESS
@@ -280,6 +329,15 @@ internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
                 WindowsVolumeDiskMappingService.MaxExtents * WindowsVolumeDiskMappingService.ExtentSize];
             int length = Query(handle, IoctlExtents, null, data);
             return length < 0 ? null : WindowsDiskTemperatureService.ParseExtents(data.AsSpan(0, length));
+        }
+        // Номер тома используется только для проверки принадлежности измерения, не выводится.
+        public uint? ReadFileSystemSerial() => GetVolumeInformationByHandleW(handle, IntPtr.Zero, 0,
+            out uint serial, out _, out _, IntPtr.Zero, 0) ? serial : null;
+        public bool? ReadDirty()
+        {
+            var data = new byte[4];
+            int length = Query(handle, FsctlIsVolumeDirty, null, data);
+            return length < 0 ? null : WindowsDiskTemperatureService.ParseDirtyFlag(data.AsSpan(0, length));
         }
         public void Dispose() => handle.Dispose();
     }
@@ -361,6 +419,11 @@ internal sealed class WindowsNativeTemperatureSource : IWindowsTemperatureSource
     internal static extern bool SetThreadErrorMode(uint mode, out uint oldMode);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint GetDriveTypeW(string path);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr volumeName,
+        uint volumeNameSize, out uint serial, out uint maxComponentLength, out uint flags,
+        IntPtr fileSystemName, uint fileSystemNameSize);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
         IntPtr security, uint disposition, uint flags, IntPtr template);

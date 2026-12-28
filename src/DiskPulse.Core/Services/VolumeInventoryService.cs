@@ -22,6 +22,7 @@ public sealed record VolumeInventoryEntry(
     long? AvailableBytes,
     string? Source)
 {
+    public bool? FileSystemReadOnly { get; init; }
     public long? UsedBytes => TotalBytes is long total && FreeBytes is long free
         && total >= 0 && free >= 0 && free <= total ? total - free : null;
 }
@@ -137,7 +138,7 @@ public sealed class VolumeInventoryService
             var label = new StringBuilder(1024);
             var format = new StringBuilder(256);
             var metadata = WindowsVolumeApi.GetVolumeInformation(root, label, (uint)label.Capacity,
-                out _, out _, out _, format, (uint)format.Capacity);
+                out _, out _, out var flags, format, (uint)format.Capacity);
             var space = WindowsVolumeApi.GetDiskFreeSpace(root, out var available, out var total, out var free);
             // The Windows API may report quota-aware total/available bytes. An inconsistent
             // total/free combination remains unknown rather than being clamped.
@@ -147,13 +148,16 @@ public sealed class VolumeInventoryService
                 metadata ? NonEmpty(label.ToString()) : null,
                 metadata ? NonEmpty(format.ToString()) : null,
                 kind, Availability(metadata, capacity.Total.HasValue && capacity.Free.HasValue),
-                capacity.Total, capacity.Free, capacity.Available, null);
+                capacity.Total, capacity.Free, capacity.Available, null)
+            { FileSystemReadOnly = WindowsReadOnlyFlag(metadata, flags) };
         }
         finally
         {
             WindowsVolumeApi.SetThreadErrorMode(oldMode, out _);
         }
     }
+
+    internal static bool? WindowsReadOnlyFlag(bool metadata, uint flags) => metadata ? (flags & 0x00080000u) != 0 : null;
 
     private static long? Signed(ulong value) => value <= long.MaxValue ? (long)value : null;
 
@@ -196,7 +200,8 @@ public sealed class VolumeInventoryService
         "efivarfs", "nsfs", "fuse.portal", "fuse.gvfsd-fuse", "fuse.lxcfs"
     };
 
-    internal sealed record LinuxMount(string Id, string MountPath, string FileSystem, string Source, bool Ambiguous = false);
+    internal sealed record LinuxMount(string Id, string MountPath, string FileSystem, string Source, bool Ambiguous = false,
+        bool? ReadOnly = null);
 
     /// <summary>Parse the current mount namespace without walking any directory or file.</summary>
     internal static IReadOnlyList<LinuxMount> ParseLinuxMountInfo(IEnumerable<string> lines)
@@ -210,23 +215,38 @@ public sealed class VolumeInventoryService
             var root = UnescapeMountField(fields[4]);
             var format = fields[separator + 1];
             var source = UnescapeMountField(fields[separator + 2]);
+            // /proc/self/mountinfo содержит отдельно опции mount и superblock.
+            var readOnly = ParseLinuxReadOnly(fields[5], fields[separator + 3]);
             if (!root.StartsWith('/') || (root != "/" && (VirtualFileSystems.Contains(format) ||
                 source.StartsWith("/dev/loop", StringComparison.Ordinal)))) continue;
             // Keep each mount point separate (bind mounts/subvolumes may overlap).
             // No totals are combined across these rows.
             if (mounts.TryGetValue(root, out var previous) &&
-                (previous.Ambiguous || previous.FileSystem != format || previous.Source != source))
+                (previous.Ambiguous || previous.FileSystem != format || previous.Source != source || previous.ReadOnly != readOnly))
             {
                 // A stacked mount may shadow another. Do not guess its backing source.
                 mounts[root] = new LinuxMount(fields[0], root, "", "", true);
             }
             else
             {
-                mounts[root] = new LinuxMount(fields[0], root, format, source);
+                mounts[root] = new LinuxMount(fields[0], root, format, source, ReadOnly: readOnly);
             }
             if (mounts.Count > MaximumVolumes) break;
         }
         return mounts.Values.ToArray();
+    }
+
+    internal static bool? ParseLinuxReadOnly(string mountOptions, string superOptions)
+    {
+        static bool? Mode(string options)
+        {
+            var values = options.Split(',');
+            bool ro = values.Contains("ro", StringComparer.Ordinal), rw = values.Contains("rw", StringComparer.Ordinal);
+            return ro == rw ? null : ro;
+        }
+        var mount = Mode(mountOptions);
+        var super = Mode(superOptions);
+        return mount.HasValue && super.HasValue ? mount.Value || super.Value : null;
     }
 
     private static string UnescapeMountField(string value) => value
@@ -291,19 +311,22 @@ public sealed class VolumeInventoryService
                 if (!drive.IsReady)
                 {
                     volumes.Add(new(mount.Id, [mount.MountPath], null, mount.FileSystem, kind,
-                        VolumeInventoryAvailability.Partial, null, null, null, mount.Source));
+                        VolumeInventoryAvailability.Partial, null, null, null, mount.Source)
+                    { FileSystemReadOnly = mount.ReadOnly });
                     continue;
                 }
 
                 var capacity = NormalizeCapacity(drive.TotalSize, drive.TotalFreeSpace, drive.AvailableFreeSpace);
                 volumes.Add(new(mount.Id, [mount.MountPath], null, mount.FileSystem, kind,
                     Availability(true, capacity.Total.HasValue && capacity.Free.HasValue),
-                    capacity.Total, capacity.Free, capacity.Available, mount.Source));
+                    capacity.Total, capacity.Free, capacity.Available, mount.Source)
+                { FileSystemReadOnly = mount.ReadOnly });
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
             {
                 volumes.Add(new(mount.Id, [mount.MountPath], null, mount.FileSystem, kind,
-                    VolumeInventoryAvailability.Partial, null, null, null, mount.Source));
+                    VolumeInventoryAvailability.Partial, null, null, null, mount.Source)
+                    { FileSystemReadOnly = mount.ReadOnly });
             }
         }
         return new(DateTimeOffset.Now, volumes, mounts.Count <= MaximumVolumes);

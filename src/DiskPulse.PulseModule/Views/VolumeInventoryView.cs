@@ -360,6 +360,12 @@ public sealed class VolumeInventoryView : UserControl
         inspectorContent.Children.Add(StyledText(label, "inventory-volume-title"));
         inspectorContent.Children.Add(StyledText(roots, "inventory-mount"));
         inspectorContent.Children.Add(StyledText($"{volume.FileSystem ?? "—"}  ·  {Kind(volume.Kind)}  ·  {Availability(volume.Availability)}", "inventory-secondary"));
+        inspectorContent.Children.Add(StyledText(volume.FileSystemReadOnly switch
+        {
+            true => L("Файловая система: только чтение", "File system: read-only"),
+            false => L("Флаг «только чтение» не установлен", "Read-only flag not set"),
+            _ => L("Режим файловой системы: —", "File system access mode: —")
+        }, "inventory-secondary"));
         inspectorContent.Children.Add(StyledText(L($"Всего: {Capacity(volume.TotalBytes)}", $"Total: {Capacity(volume.TotalBytes)}"), "inventory-secondary"));
         inspectorContent.Children.Add(StyledText(L($"Занято: {Capacity(volume.UsedBytes)}", $"Used: {Capacity(volume.UsedBytes)}"), "inventory-secondary"));
         inspectorContent.Children.Add(StyledText(L($"Свободно: {Capacity(volume.FreeBytes)}", $"Free: {Capacity(volume.FreeBytes)}"), "inventory-secondary"));
@@ -395,6 +401,16 @@ public sealed class VolumeInventoryView : UserControl
                 metadata.Children.Add(detailText);
                 temperaturePanel.HorizontalAlignment = HorizontalAlignment.Stretch;
                 metadata.Children.Add(temperaturePanel);
+                if (windowsLocal && volume.Kind == VolumeInventoryKind.Fixed)
+                {
+                    var stateText = StyledText("", "inventory-secondary");
+                    var stateButton = new Button { Content = L("Проверить состояние тома (dirty)", "Inspect volume dirty flag"),
+                        HorizontalAlignment = HorizontalAlignment.Left };
+                    stateButton.Classes.Add("secondary-btn");
+                    stateButton.Click += async (_, _) => await LoadWindowsVolumeStateAsync(volume, generation, stateButton, stateText);
+                    metadata.Children.Add(stateButton);
+                    metadata.Children.Add(stateText);
+                }
             }
             // Раскрытие само по себе не запускает аппаратный запрос.
             inspectorContent.Children.Add(Section(L("Сведения и датчики", "Details and sensors"), metadata));
@@ -487,6 +503,28 @@ public sealed class VolumeInventoryView : UserControl
                         temperaturePanel.Children.Add(measure);
                         temperaturePanel.Children.Add(temp);
                     }
+                    var ioEligible = linux.Disks.Where(d => d.KernelSubsystem == "nvme" && d.Transport == "pcie" ||
+                        d.KernelSubsystem == "scsi" && (d.Transport is null or "ata" or "sata" or "sas" or "usb")).ToArray();
+                    if (ioEligible.Length > 0) temperaturePanel.Children.Add(new TextBlock
+                    {
+                        Text = L("Счётчики ввода-вывода ядра сбрасываются после перезапуска, переподключения или переполнения. Это не SMART.",
+                            "Kernel I/O counters reset on reboot, reattachment or overflow. These are not SMART."),
+                        TextWrapping = TextWrapping.Wrap, Opacity = 0.8
+                    });
+                    foreach (var disk in ioEligible)
+                    {
+                        var stats = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+                        var measure = new Button
+                        {
+                            HorizontalAlignment = HorizontalAlignment.Left,
+                            Content = L($"Ввод-вывод · {disk.KernelName ?? disk.DeviceNumber.ToString()}",
+                                $"I/O counters · {disk.KernelName ?? disk.DeviceNumber.ToString()}")
+                        };
+                        measure.Classes.Add("secondary-btn");
+                        measure.Click += async (_, _) => await LoadLinuxIoAsync(volume, disk.DeviceNumber, generation, measure, stats);
+                        temperaturePanel.Children.Add(measure);
+                        temperaturePanel.Children.Add(stats);
+                    }
                 }
                 return;
             }
@@ -543,23 +581,34 @@ public sealed class VolumeInventoryView : UserControl
                     };
                     measure.Classes.Add("secondary-btn");
                     CheckBox? consent = null;
+                    ComboBox? retention = null, interval = null;
+                    var chartPanel = new StackPanel { Spacing = 5 };
                     if (_nvmeHistory is not null && disk.Bus == WindowsStorageBus.Nvme)
                     {
                         consent = new CheckBox
                         {
                             Content = new TextBlock
                             {
-                                Text = L("Сохранить следующее измерение локально (история за 90 дней; очистка при сохранении)",
-                                    "Save next measurement locally (90-day history; pruned on save)"),
+                                Text = L("Сохранить измерение и применить выбранные настройки истории ко всем локальным NVMe (очистка при сохранении)",
+                                    "Save measurement and apply selected history settings to all local NVMe (pruned on save)"),
                                 TextWrapping = TextWrapping.Wrap
                             },
                             IsChecked = false
                         };
                         temperaturePanel.Children.Add(consent);
+                        temperaturePanel.Children.Add(StyledText(L("Хранить историю", "History retention"), "inventory-secondary"));
+                        retention = new ComboBox { ItemsSource = new[] { L("Без изменений", "Keep current"), L("7 дней", "7 days"), L("30 дней", "30 days"), L("90 дней", "90 days") }, SelectedIndex = 0 };
+                        temperaturePanel.Children.Add(retention);
+                        AutomationProperties.SetName(retention, L("Срок хранения истории NVMe", "NVMe history retention"));
+                        temperaturePanel.Children.Add(StyledText(L("Интервал между сохраняемыми точками", "Interval between saved samples"), "inventory-secondary"));
+                        interval = new ComboBox { ItemsSource = new[] { L("Без изменений", "Keep current"), L("15 минут", "15 min"), L("1 час", "1 hour"), L("6 часов", "6 hours"), L("24 часа", "24 hours") }, SelectedIndex = 0 };
+                        AutomationProperties.SetName(interval, L("Интервал истории NVMe", "NVMe history interval"));
+                        temperaturePanel.Children.Add(interval);
                     }
-                    measure.Click += async (_, _) => await LoadWindowsTemperatureAsync(volume, disk.DiskNumber, generation, measure, temp, consent);
+                    measure.Click += async (_, _) => await LoadWindowsTemperatureAsync(volume, disk.DiskNumber, generation, measure, temp, consent, retention, interval, chartPanel);
                     temperaturePanel.Children.Add(measure);
                     temperaturePanel.Children.Add(temp);
+                    temperaturePanel.Children.Add(chartPanel);
                 }
             }
         }
@@ -617,7 +666,8 @@ public sealed class VolumeInventoryView : UserControl
     }
 
     private async Task LoadWindowsTemperatureAsync(VolumeInventoryEntry volume, uint disk,
-        long generation, Button button, TextBlock resultText, CheckBox? consent)
+        long generation, Button button, TextBlock resultText, CheckBox? consent,
+        ComboBox? retention, ComboBox? interval, StackPanel chartPanel)
     {
         if (!_attached || _activeRead is not null || generation != _snapshotGeneration || !OperatingSystem.IsWindows()) return;
         if (_activeMappingRead is not null)
@@ -629,7 +679,12 @@ public sealed class VolumeInventoryView : UserControl
         _activeMappingRead = cts;
         button.IsEnabled = false;
         bool saveHistory = consent?.IsChecked == true;
+        int? retentionDays = retention?.SelectedIndex switch { 1 => 7, 2 => 30, 3 => 90, _ => null };
+        int? intervalMinutes = interval?.SelectedIndex switch { 1 => 15, 2 => 60, 3 => 360, 4 => 1440, _ => null };
         if (consent is not null) { consent.IsChecked = false; consent.IsEnabled = false; }
+        if (retention is not null) retention.IsEnabled = false;
+        if (interval is not null) interval.IsEnabled = false;
+        chartPanel.Children.Clear();
         resultText.Text = L("Чтение диагностики…", "Reading diagnostics…");
         try
         {
@@ -642,11 +697,17 @@ public sealed class VolumeInventoryView : UserControl
                 // Запись только после отдельного согласия именно на это измерение.
                 // Без согласия показываем уже сохранённые точки без создания файлов.
                 var history = await Task.Run(() => cts.IsCancellationRequested ? null :
-                    saveHistory ? _nvmeHistory.Record(result, true, DateTimeOffset.UtcNow) :
+                    saveHistory ? _nvmeHistory.Record(result, true, DateTimeOffset.UtcNow, retentionDays, intervalMinutes) :
                         _nvmeHistory.Read(result, DateTimeOffset.UtcNow), cts.Token);
                 if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested || history is null) return;
-                if (saveHistory || history.Samples.Count > 0 || history.Status == NvmeHealthHistoryStatus.InvalidHistory)
+                if (saveHistory || history.Samples.Count > 0 || history.Status is NvmeHealthHistoryStatus.InvalidHistory or NvmeHealthHistoryStatus.Available)
                     resultText.Text += Environment.NewLine + FormatNvmeHistory(history);
+                if (history.Samples.Count > 0) chartPanel.Children.Add(new NvmeHealthHistoryChartView(history.Samples));
+                if (saveHistory && (history.Status is NvmeHealthHistoryStatus.Saved or NvmeHealthHistoryStatus.PolicyUpdated))
+                {
+                    if (retention is not null) retention.SelectedIndex = 0;
+                    if (interval is not null) interval.SelectedIndex = 0;
+                }
             }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
@@ -662,8 +723,95 @@ public sealed class VolumeInventoryView : UserControl
             {
                 button.IsEnabled = true;
                 if (consent is not null) consent.IsEnabled = true;
+                if (retention is not null) retention.IsEnabled = true;
+                if (interval is not null) interval.IsEnabled = true;
             }
         }
+    }
+
+    private async Task LoadLinuxIoAsync(VolumeInventoryEntry volume, LinuxBlockDeviceNumber disk,
+        long generation, Button button, TextBlock resultText)
+    {
+        if (!_attached || _activeRead is not null || generation != _snapshotGeneration || !OperatingSystem.IsLinux()) return;
+        if (_activeMappingRead is not null)
+        {
+            resultText.Text = L("Другой запрос к накопителю ещё выполняется.", "Another storage query is still running.");
+            return;
+        }
+        using var cts = new CancellationTokenSource();
+        _activeMappingRead = cts;
+        button.IsEnabled = false;
+        resultText.Text = L("Чтение счётчиков ядра…", "Reading kernel counters…");
+        try
+        {
+            var result = await _linuxTemperature.ReadIoAsync(volume.LogicalId, volume.MountPaths[0], disk, cts.Token);
+            if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+            resultText.Text = FormatLinuxIo(result);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                resultText.Text = L("Счётчики ядра недоступны.", "Kernel counters unavailable.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeMappingRead, cts)) _activeMappingRead = null;
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested) button.IsEnabled = true;
+        }
+    }
+
+    public static string FormatLinuxIo(LinuxDiskTemperatureObservation result)
+    {
+        if (result.Status != LinuxDiskTemperatureStatus.Observed || result.IoCounters is not { } counters)
+            return L("Счётчики ядра не подтверждены. SMART: —", "Kernel counters unverified. SMART: —");
+        return L($"Чтение ядром: {counters.ReadBytes:N0} байт · операций {counters.CompletedReads:N0}",
+            $"Kernel reads: {counters.ReadBytes:N0} bytes · operations {counters.CompletedReads:N0}") + Environment.NewLine +
+            L($"Запись ядром: {counters.WrittenBytes:N0} байт · операций {counters.CompletedWrites:N0}",
+                $"Kernel writes: {counters.WrittenBytes:N0} bytes · operations {counters.CompletedWrites:N0}") + Environment.NewLine +
+            L("Наработка, ресурс и аппаратные ошибки: —", "Power-on hours, endurance and hardware errors: —") + Environment.NewLine +
+            L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}", $"Observed: {result.ObservedAtUtc.ToLocalTime():g}");
+    }
+
+    private async Task LoadWindowsVolumeStateAsync(VolumeInventoryEntry volume, long generation, Button button, TextBlock text)
+    {
+        if (!_attached || _activeRead is not null || generation != _snapshotGeneration || !OperatingSystem.IsWindows() ||
+            volume.Kind != VolumeInventoryKind.Fixed) return;
+        if (_activeMappingRead is not null)
+        {
+            text.Text = L("Другой запрос к накопителю ещё выполняется.", "Another storage query is still running.");
+            return;
+        }
+        using var cts = new CancellationTokenSource();
+        _activeMappingRead = cts;
+        button.IsEnabled = false;
+        text.Text = L("Чтение флага тома…", "Reading volume flag…");
+        try
+        {
+            var result = await _windowsTemperature.ReadVolumeStateAsync(volume.LogicalId, cts.Token);
+            if (!_attached || generation != _snapshotGeneration || cts.IsCancellationRequested) return;
+            text.Text = FormatVolumeState(result);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested)
+                text.Text = L("Флаг тома недоступен.", "Volume flag unavailable.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeMappingRead, cts)) _activeMappingRead = null;
+            if (_attached && generation == _snapshotGeneration && !cts.IsCancellationRequested) button.IsEnabled = true;
+        }
+    }
+
+    public static string FormatVolumeState(WindowsVolumeStateObservation result)
+    {
+        if (result.Dirty is null) return L("Флаг состояния тома (dirty): — (нет подтверждённых данных)", "Volume dirty flag: — (unverified)");
+        return (result.Dirty.Value
+            ? L("Флаг dirty установлен. Том требует внимания; ремонт не запускался.", "Dirty flag set. Volume needs attention; no repair started.")
+            : L("Флаг dirty не установлен. Это не полная проверка файловой системы.", "Dirty flag not set. This is not a full file system check."))
+            + Environment.NewLine + L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}", $"Observed: {result.ObservedAtUtc.ToLocalTime():g}");
     }
 
     public static string FormatNvmeHistory(NvmeHealthHistoryResult result)
@@ -673,14 +821,19 @@ public sealed class VolumeInventoryView : UserControl
             NvmeHealthHistoryStatus.Available => L("Сохранённые локальные измерения.", "Saved local measurements."),
             NvmeHealthHistoryStatus.Empty => L("История пока пуста.", "History is empty."),
             NvmeHealthHistoryStatus.Saved => L("Измерение сохранено локально.", "Measurement saved locally."),
-            NvmeHealthHistoryStatus.Unchanged => L("Новое измерение не добавлено (интервал не менее часа или часы изменились).",
-                "No new measurement saved (minimum hourly interval or clock changed)."),
+            NvmeHealthHistoryStatus.PolicyUpdated => L("Настройки истории сохранены; новая точка пока не добавлена.", "History settings saved; no new sample yet."),
+            NvmeHealthHistoryStatus.Unchanged => L("Новое измерение не добавлено (интервал не прошёл или часы изменились).",
+                "No new measurement saved (interval not elapsed or clock changed)."),
             NvmeHealthHistoryStatus.IdentityUnavailable => L("История недоступна: нет подтверждённого постоянного идентификатора.", "History unavailable: stable device identity unverified."),
             NvmeHealthHistoryStatus.InvalidHistory => L("История повреждена; исходный файл сохранён.", "Invalid history; original file preserved."),
             _ => L("Не удалось сохранить историю.", "History was not saved.")
         };
-        if (result.Samples.Count == 0) return status;
-        var lines = new List<string> { status, L($"Локальная история: {result.Samples.Count} точек · последние 5",
+        string policy = L($"Настройки: {result.Policy.RetentionDays} дн. · не чаще {result.Policy.MinimumIntervalMinutes} мин.",
+            $"Settings: {result.Policy.RetentionDays} days · at least {result.Policy.MinimumIntervalMinutes} min between samples");
+        if (result.Samples.Count == 0)
+            return result.Status is NvmeHealthHistoryStatus.Available or NvmeHealthHistoryStatus.Empty ? status + Environment.NewLine + policy : status;
+        var lines = new List<string> { status, policy,
+            L($"Локальная история: {result.Samples.Count} точек · последние 5",
             $"Local history: {result.Samples.Count} samples · latest 5") };
         foreach (var sample in result.Samples.OrderByDescending(x => x.ObservedAtUtc).Take(5))
         {
@@ -742,8 +895,8 @@ public sealed class VolumeInventoryView : UserControl
             lines.Add(L("Износ, счётчики и температура ATA/SATA: —", "ATA/SATA wear, counters and temperature: —"));
         }
         else lines.Add(L("SMART и ресурс: —", "SMART and endurance: —"));
-        lines.Add(L("Переназначенные секторы и состояние файловой системы: —",
-            "Reallocated sectors and file system state: —"));
+        lines.Add(L("Переназначенные секторы: — · состояние файловой системы проверяется отдельно",
+            "Reallocated sectors: — · file system state checked separately"));
         lines.Add(L($"Измерено: {result.ObservedAtUtc.ToLocalTime():g}", $"Observed: {result.ObservedAtUtc.ToLocalTime():g}"));
         return string.Join(Environment.NewLine, lines);
     }

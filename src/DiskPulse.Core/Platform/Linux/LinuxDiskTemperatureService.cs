@@ -12,7 +12,14 @@ public enum LinuxDiskTemperatureStatus
 /// <summary>Temperature of a verified local NVMe controller, not an SSD-health score.</summary>
 public sealed record LinuxDiskTemperatureObservation(
     LinuxBlockDeviceNumber DeviceNumber, LinuxDiskTemperatureStatus Status,
-    decimal? ControllerTemperatureCelsius, DateTimeOffset ObservedAtUtc);
+    decimal? ControllerTemperatureCelsius, DateTimeOffset ObservedAtUtc)
+{
+    public LinuxKernelIoCounters? IoCounters { get; init; }
+}
+
+/// <summary>Счётчики текущего kernel block device, не SMART и не накопленные за жизнь SSD.</summary>
+public sealed record LinuxKernelIoCounters(ulong CompletedReads, ulong CompletedWrites,
+    System.Numerics.BigInteger ReadBytes, System.Numerics.BigInteger WrittenBytes);
 
 /// <summary>
 /// Explicit, on-demand sysfs observation for one backing device of an existing
@@ -31,9 +38,19 @@ public sealed class LinuxDiskTemperatureService
                 : ReadFromSource(logicalId, mountPath, selectedDisk, new LinuxNvmeTemperatureSource(), cancellationToken);
         }, cancellationToken);
 
+    public Task<LinuxDiskTemperatureObservation> ReadIoAsync(string? logicalId, string? mountPath,
+        LinuxBlockDeviceNumber selectedDisk, CancellationToken cancellationToken = default) =>
+        Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return !OperatingSystem.IsLinux()
+                ? Unknown(selectedDisk, LinuxDiskTemperatureStatus.Unsupported)
+                : ReadFromSource(logicalId, mountPath, selectedDisk, new LinuxNvmeTemperatureSource(), cancellationToken, readIo: true);
+        }, cancellationToken);
+
     internal static LinuxDiskTemperatureObservation ReadFromSource(string? logicalId, string? mountPath,
         LinuxBlockDeviceNumber selectedDisk, ILinuxDiskTemperatureSource source,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool readIo = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Reuse the repository's existing mount and topology validator; capture
@@ -45,13 +62,14 @@ public sealed class LinuxDiskTemperatureService
         if (!first.Disks.Any(x => x.DeviceNumber == selectedDisk))
             return Unknown(selectedDisk, LinuxDiskTemperatureStatus.DeviceNotMapped);
         if (!firstSource.Nodes.TryGetValue(selectedDisk, out var node) || node is null ||
-            !EligibleNode(node))
+            !(readIo ? EligibleIoNode(node) : EligibleNode(node)))
             return Unknown(selectedDisk, LinuxDiskTemperatureStatus.IdentityUnavailable);
 
         cancellationToken.ThrowIfCancellationRequested();
         if (!SameNode(node, source.ReadNode(selectedDisk, cancellationToken)))
             return Unknown(selectedDisk, LinuxDiskTemperatureStatus.Changed);
-        string? sample = source.ReadCompositeTemperature(node, cancellationToken);
+        string? sample = readIo ? source.ReadBlockStatistics(node, cancellationToken) :
+            source.ReadCompositeTemperature(node, cancellationToken);
         var observed = DateTimeOffset.UtcNow;
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -67,6 +85,12 @@ public sealed class LinuxDiskTemperatureService
             firstSource.Mount is null || lastSource.Mount != firstSource.Mount)
             return Unknown(selectedDisk, LinuxDiskTemperatureStatus.Changed);
 
+        if (readIo)
+        {
+            var counters = ParseBlockStatistics(sample);
+            return counters is null ? Unknown(selectedDisk, LinuxDiskTemperatureStatus.SensorUnavailable)
+                : new(selectedDisk, LinuxDiskTemperatureStatus.Observed, null, observed) { IoCounters = counters };
+        }
         return TryParseTemperature(sample, out decimal temperature)
             ? new(selectedDisk, LinuxDiskTemperatureStatus.Observed, temperature, observed)
             : Unknown(selectedDisk, LinuxDiskTemperatureStatus.SensorUnavailable);
@@ -78,6 +102,25 @@ public sealed class LinuxDiskTemperatureService
     internal static bool EligibleNode(LinuxBlockNode node) =>
         node.DeviceBacked && node.TopologyKnown && node.Parent is null && node.Slaves.Count == 0 &&
         node.DiskSequence is > 0 && node.KernelSubsystem == "nvme" && node.Transport == "pcie";
+
+    internal static bool EligibleIoNode(LinuxBlockNode node) =>
+        node.DeviceBacked && node.TopologyKnown && node.Parent is null && node.Slaves.Count == 0 && node.DiskSequence is > 0 &&
+        (node.KernelSubsystem == "nvme" && node.Transport == "pcie" ||
+            node.KernelSubsystem == "scsi" && (node.Transport is null or "ata" or "sata" or "sas" or "usb"));
+
+    internal static LinuxKernelIoCounters? ParseBlockStatistics(string? value)
+    {
+        if (value is null || value.Length is 0 or > 1024) return null;
+        var fields = value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        // 11 основных полей, затем 4 discard и 2 flush при поддержке ядром.
+        if (fields.Length is not (11 or 15 or 17)) return null;
+        var numbers = new ulong[fields.Length];
+        for (int i = 0; i < fields.Length; i++)
+            if (!ulong.TryParse(fields[i], NumberStyles.None, CultureInfo.InvariantCulture, out numbers[i])) return null;
+        // Ядро экспортирует именно стандартные 512-байтовые сектора.
+        return new(numbers[0], numbers[4], new System.Numerics.BigInteger(numbers[2]) * 512,
+            new System.Numerics.BigInteger(numbers[6]) * 512);
+    }
 
     private static bool SameNode(LinuxBlockNode? a, LinuxBlockNode? b) =>
         a is null ? b is null : b is not null &&
@@ -126,6 +169,7 @@ public sealed class LinuxDiskTemperatureService
 internal interface ILinuxDiskTemperatureSource : ILinuxBlockMappingSource
 {
     string? ReadCompositeTemperature(LinuxBlockNode verifiedNode, CancellationToken cancellationToken);
+    string? ReadBlockStatistics(LinuxBlockNode verifiedNode, CancellationToken cancellationToken) => null;
 }
 
 /// <summary>Reads fixed kernel attributes only. A trusted local sysfs namespace is assumed.</summary>
@@ -138,6 +182,16 @@ internal sealed class LinuxNvmeTemperatureSource : ILinuxDiskTemperatureSource
     public IReadOnlyList<string>? ReadMountInfo(CancellationToken token) => _mapping.ReadMountInfo(token);
     public LinuxBlockNode? ReadNode(LinuxBlockDeviceNumber number, CancellationToken token) =>
         _mapping.ReadNode(number, token);
+
+    public string? ReadBlockStatistics(LinuxBlockNode verifiedNode, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsLinux() || !LinuxDiskTemperatureService.EligibleIoNode(verifiedNode)) return null;
+        // Fixed trusted sysfs attribute for the verified kernel device; no /dev reads.
+        var result = ReadText(verifiedNode.Identity, "stat");
+        token.ThrowIfCancellationRequested();
+        return result;
+    }
 
     public string? ReadCompositeTemperature(LinuxBlockNode verifiedNode, CancellationToken token)
     {
@@ -215,7 +269,7 @@ internal sealed class LinuxNvmeTemperatureSource : ILinuxDiskTemperatureSource
 
     private static string? ReadText(string directory, string attribute)
     {
-        if (!RealDirectory(directory) || attribute is not ("name" or "temp1_label" or "temp1_input"))
+        if (!RealDirectory(directory) || attribute is not ("name" or "temp1_label" or "temp1_input" or "stat"))
             return null;
         try
         {
@@ -224,9 +278,10 @@ internal sealed class LinuxNvmeTemperatureSource : ILinuxDiskTemperatureSource
             using var stream = new FileStream(info.FullName, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
-            var buffer = new char[65];
+            int limit = attribute == "stat" ? 1024 : 64;
+            var buffer = new char[limit + 1];
             int count = reader.ReadBlock(buffer, 0, buffer.Length);
-            return count > 64 ? null : new string(buffer, 0, count).Trim();
+            return count > limit ? null : new string(buffer, 0, count).Trim();
         }
         catch (Exception ex) when (IsReadFailure(ex)) { return null; }
     }

@@ -104,6 +104,46 @@ public sealed class LinuxDiskTemperatureServiceTests
     public void SensorDirectoryNameRequiresExactKernelToken(string name, bool expected) =>
         Assert.Equal(expected, LinuxNvmeTemperatureSource.ValidHwmonName(name));
 
+    [Theory]
+    [InlineData("pcie","nvme")]
+    [InlineData("usb","scsi")]
+    [InlineData("sata","scsi")]
+    public void KernelIo_UsesVerifiedLeafAndNeverRequestsSmart(string transport, string subsystem)
+    {
+        var source = new FakeSource { Node = Leaf(transport, subsystem) };
+        var result = LinuxDiskTemperatureService.ReadFromSource(MountId, MountPath, Disk, source, readIo:true);
+        Assert.Equal(LinuxDiskTemperatureStatus.Observed, result.Status);
+        Assert.Null(result.ControllerTemperatureCelsius);
+        Assert.NotNull(result.IoCounters);
+        Assert.Equal(17UL, result.IoCounters.CompletedReads);
+        Assert.Equal(5UL, result.IoCounters.CompletedWrites);
+        Assert.Equal(new System.Numerics.BigInteger(5120),result.IoCounters.ReadBytes);
+        Assert.Equal(new System.Numerics.BigInteger(10240),result.IoCounters.WrittenBytes);
+        Assert.Equal(0,source.SensorCalls);
+        Assert.Equal(1,source.IoCalls);
+        source = new FakeSource { Node = Leaf(transport,subsystem), ChangeAfterRead = true };
+        Assert.Null(LinuxDiskTemperatureService.ReadFromSource(MountId,MountPath,Disk,source,readIo:true).IoCounters);
+        source = new FakeSource { Node = Leaf(transport,subsystem), UnmountAfterRead = true };
+        Assert.Null(LinuxDiskTemperatureService.ReadFromSource(MountId,MountPath,Disk,source,readIo:true).IoCounters);
+    }
+
+    [Fact]
+    public void KernelIo_RejectsRemoteUnknownIdentityAndMalformedCounters()
+    {
+        var source = new FakeSource { Node = Leaf("tcp","nvme") };
+        Assert.Null(LinuxDiskTemperatureService.ReadFromSource(MountId,MountPath,Disk,source,readIo:true).IoCounters);
+        Assert.Equal(0,source.IoCalls);
+        source = new FakeSource { Node = Leaf("usb","scsi",sequence:null) };
+        Assert.Null(LinuxDiskTemperatureService.ReadFromSource(MountId,MountPath,Disk,source,readIo:true).IoCounters);
+        Assert.Equal(0,source.IoCalls);
+        foreach (var invalid in new[] {"1 2 3", "1 0 -3 0 1 0 2 0 0 0 0", new string('1', 1025)})
+            Assert.Null(LinuxDiskTemperatureService.ParseBlockStatistics(invalid));
+        var counters = LinuxDiskTemperatureService.ParseBlockStatistics("17 0 18446744073709551615 0 5 0 20 0 0 0 0 0 0 0 0 0 0");
+        Assert.NotNull(counters);
+        Assert.Equal(new System.Numerics.BigInteger(ulong.MaxValue)*512,counters.ReadBytes);
+        Assert.Equal(System.Numerics.BigInteger.Zero, LinuxDiskTemperatureService.ParseBlockStatistics("0 0 0 0 0 0 0 0 0 0 0")!.ReadBytes);
+    }
+
     private static LinuxDiskTemperatureObservation Read(FakeSource source) =>
         LinuxDiskTemperatureService.ReadFromSource(MountId, MountPath, Disk, source);
 
@@ -115,6 +155,7 @@ public sealed class LinuxDiskTemperatureServiceTests
         public bool ChangeAfterRead { get; set; }
         public bool UnmountAfterRead { get; set; }
         public int SensorCalls { get; private set; }
+        public int IoCalls { get; private set; }
         public int MountReads { get; private set; }
 
         public IReadOnlyList<string>? ReadMountInfo(CancellationToken token)
@@ -130,6 +171,16 @@ public sealed class LinuxDiskTemperatureServiceTests
             return number == Partition
                 ? new(Partition, "/sys/devices/fixture/partition", null, true, Disk, [], false, null, null, null, null, null)
                 : number == Disk ? Node : null;
+        }
+
+        public string? ReadBlockStatistics(LinuxBlockNode verifiedNode, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.Equal(Disk, verifiedNode.Number);
+            IoCalls++;
+            if (ChangeAfterRead) Node = Node with { DiskSequence = 8 };
+            if (UnmountAfterRead) Mounted = false;
+            return "17 0 10 0 5 0 20 0 0 0 0";
         }
 
         public string? ReadCompositeTemperature(LinuxBlockNode verifiedNode, CancellationToken token)
