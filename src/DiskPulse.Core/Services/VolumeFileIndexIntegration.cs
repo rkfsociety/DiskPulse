@@ -303,8 +303,8 @@ public sealed partial class VolumeFileIndexService
 
             // Validate every existing candidate before deleting anything. Never touch
             // symlinks, directories, unknown/foreign files, or the coordination file.
-            var candidates = new List<string>(2);
-            foreach (var path in new[] { PrimaryPath, PendingPath })
+            var candidates = new List<string>(4);
+            foreach (var path in new[] { PrimaryPath, PendingPath, BaselinePath, BaselinePendingPath })
             {
                 var state = PathState(path);
                 if (state == FileState.Missing) continue;

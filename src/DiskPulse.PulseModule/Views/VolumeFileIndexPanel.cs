@@ -27,6 +27,11 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private readonly Func<VolumeInventoryEntry, string, VolumeFileClass, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _categoryPage;
     private readonly Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> _sameSizePage;
     private readonly Func<CancellationToken, Task<string>> _clear;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> _pinBaseline;
+    private readonly Func<VolumeInventoryEntry, string, int, CancellationToken, Task<VolumeFileIndexComparison>> _compareBaseline;
+    private readonly Button _pin = new(), _compare = new();
+    private readonly ComboBox _baselineAge = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private static readonly int[] BaselineAgeDays = [7, 30, 90];
     private readonly Button _build = new(), _find = new(), _clearIndex = new(), _cancel = new(), _previous = new(), _next = new();
     private readonly Button _browseRoot = new(), _up = new(), _candidateGroups = new(), _largest = new(), _categoryGroups = new();
     private readonly ComboBox _preset = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -71,7 +76,9 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexCategoryResult>> categories,
         Func<VolumeInventoryEntry, string, VolumeFileClass, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> categoryPage,
         Func<VolumeInventoryEntry, string, long, int, int, CancellationToken, Task<VolumeFileIndexSearchResult>> sameSizePage,
-        Func<CancellationToken, Task<string>> clear)
+        Func<CancellationToken, Task<string>> clear,
+        Func<VolumeInventoryEntry, string, CancellationToken, Task<VolumeFileIndexWriteResult>> pinBaseline,
+        Func<VolumeInventoryEntry, string, int, CancellationToken, Task<VolumeFileIndexComparison>> compareBaseline)
     {
         _dialogs = dialogs;
         _admission = admission;
@@ -84,6 +91,13 @@ internal sealed class VolumeFileIndexPanel : UserControl
         _categoryPage = categoryPage;
         _sameSizePage = sameSizePage;
         _clear = clear;
+        _pinBaseline = pinBaseline;
+        _compareBaseline = compareBaseline;
+        _pin.Content = L("Закрепить эталон", "Pin baseline");
+        _compare.Content = L("Сравнить с эталоном", "Compare with baseline");
+        _baselineAge.ItemsSource = BaselineAgeDays.Select(days => L($"{days} дней", $"{days} days")).ToArray();
+        _baselineAge.SelectedIndex = 1;
+        Avalonia.Automation.AutomationProperties.SetName(_baselineAge, L("Максимальная давность эталона", "Maximum baseline age"));
         _preset.ItemsSource = new[]
         {
             L("Стандартный · 250 тыс. записей / 64 МиБ", "Standard · 250,000 records / 64 MiB"),
@@ -108,7 +122,7 @@ internal sealed class VolumeFileIndexPanel : UserControl
         Avalonia.Automation.AutomationProperties.SetName(_searchFilter,
             L("Фильтр записей снимка", "Snapshot record filter"));
         Avalonia.Automation.AutomationProperties.SetName(_query, L("Поиск по снимку", "Snapshot search"));
-        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest, _categoryGroups })
+        foreach (var b in new[] { _build, _find, _clearIndex, _cancel, _previous, _next, _browseRoot, _up, _candidateGroups, _largest, _categoryGroups, _pin, _compare })
         {
             b.Classes.Add(b == _build ? "primary-btn" : "secondary-btn");
             b.Margin = new Thickness(0, 0, 8, 4);
@@ -132,17 +146,25 @@ internal sealed class VolumeFileIndexPanel : UserControl
         pages.Children.Add(_next);
         var content = new StackPanel { Spacing = 7, Margin = new Thickness(8) };
         content.Children.Add(Note(L(
-            "Снимок хранит только имена, относительные пути и логические размеры локально на этом ПК. Один сохранённый том. Без автообновления. Обычный анализ ничего не сохраняет.",
-            "The snapshot stores only names, relative paths and logical lengths locally on this PC. One retained volume. No automatic updates. Normal analysis does not save it.")));
+            "Снимок хранит только имена, относительные пути и логические размеры локально на этом ПК. Один текущий снимок и один явно закреплённый эталон. Без автообновления. Обычный анализ ничего не сохраняет.",
+            "The snapshot stores only names, relative paths and logical lengths locally on this PC. One current snapshot and one explicitly pinned baseline. No automatic updates. Normal analysis does not save it.")));
         content.Children.Add(Note(L("Предел нового снимка", "New snapshot limit")));
         content.Children.Add(_preset);
         content.Children.Add(Note(L(
-            "Оба режима: до 10 минут обхода, глубина 64; системный вызов может задержать завершение. При замене временный и предыдущий снимки занимают место одновременно (до 256 МиБ).",
-            "Both modes: up to 10 minutes of traversal, depth 64; an OS call may delay completion. During replacement, the temporary and previous snapshots coexist (up to 256 MiB).")));
+            "Оба режима: до 10 минут обхода, глубина 64; системный вызов может задержать завершение. Текущий снимок и эталон — до 128 МиБ каждый; временные копии также по 128 МиБ.",
+            "Both modes: up to 10 minutes of traversal, depth 64; an OS call may delay completion. Current snapshot and baseline are up to 128 MiB each; temporary copies are also up to 128 MiB.")));
         content.Children.Add(actions);
         content.Children.Add(_progress);
         content.Children.Add(_status);
         content.Children.Add(queryBar);
+        var historyActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        historyActions.Children.Add(_pin);
+        historyActions.Children.Add(_compare);
+        content.Children.Add(Note(L("История снимков: закрепите текущий эталон, обновите снимок и сравните. Сравнение не сканирует диск и не читает содержимое файлов. Старый эталон хранится до явной замены или очистки.",
+            "Snapshot history: pin the current baseline, refresh the snapshot and compare. Comparison neither scans the disk nor reads file contents. The old baseline is retained until explicit replacement or clearing.")));
+        content.Children.Add(Note(L("Максимальная давность эталона для сравнения", "Maximum baseline age for comparison")));
+        content.Children.Add(_baselineAge);
+        content.Children.Add(historyActions);
         content.Children.Add(_folderNavigation);
         content.Children.Add(_range);
         content.Children.Add(pages);
@@ -162,6 +184,9 @@ internal sealed class VolumeFileIndexPanel : UserControl
             Content = content
         };
         _build.Click += (_, _) => _ = CreateSnapshotAsync();
+        _pin.Click += (_, _) => _ = PinBaselineAsync();
+        _compare.Click += (_, _) => _ = CompareBaselineAsync();
+        _baselineAge.SelectionChanged += (_, _) => UpdateControls();
         _clearIndex.Click += (_, _) => _ = ClearSnapshotAsync();
         _find.Click += (_, _) => _ = SearchAsync(0, _query.Text?.Trim() ?? "", CurrentSearchFilter, expected: null);
         _browseRoot.Click += (_, _) => _ = BrowseAsync(0, "", expected: null);
@@ -253,6 +278,9 @@ internal sealed class VolumeFileIndexPanel : UserControl
     private void UpdateControls()
     {
         _preset.IsEnabled = CanSelect;
+        _pin.IsEnabled = CanSelect;
+        _baselineAge.IsEnabled = CanSelect;
+        _compare.IsEnabled = CanSelect && _baselineAge.SelectedIndex >= 0 && _baselineAge.SelectedIndex < BaselineAgeDays.Length;
         _build.IsEnabled = CanSelect && VolumeFileIndexLimits.ForPreset((VolumeFileIndexPreset)_preset.SelectedIndex) is not null;
         _searchFilter.IsEnabled = CanSelect;
         _find.IsEnabled = CanSelect && CurrentSearchFilter.HasValue;
@@ -636,30 +664,140 @@ internal sealed class VolumeFileIndexPanel : UserControl
                 $"Все наблюдаемые потомки в снимке: файловых записей {recursiveFiles}, записей папок {recursiveFolders} · логически {recursiveBytes} (по путям, не физический объём)",
                 $"All observed descendants in snapshot: {recursiveFiles} file records, {recursiveFolders} folder records · {recursiveBytes} logical (by path, not physical allocation)") +
                 (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"));
+            var navigation = VolumeFileIndexNavigation.Project(result);
+            if (navigation is not null) AddNavigationTree(navigation, result, snapshot);
             if (result.Entries.Any(item => item.Kind == VolumeTraversalEntryKind.Directory))
             {
                 var map = new FolderTreemapView();
-                map.SetBrowsePage(result);
+                // Карта не должна предлагать неоднозначную папку, недоступную в дереве и таблице.
+                map.SetBrowsePage(result with { ChildFolders = result.ChildFolders.Where(child =>
+                    navigation?.Children.Any(node => node.IsNavigable && node.RelativePath == child.RelativePath) == true).ToArray() });
                 _browseMap = map;
                 map.SelectionChanged += path =>
                 {
-                    if (path is not null && CanSelect && ReferenceEquals(_browseMap, map) &&
-                        _browseMode && _descriptor == snapshot &&
-                        string.Equals(_folder, actualFolder, StringComparison.Ordinal))
-                        _ = BrowseAsync(0, path, snapshot);
+                    if (path is not null && ReferenceEquals(_browseMap, map) &&
+                        navigation?.Children.Any(node => node.IsNavigable && node.RelativePath == path) == true)
+                        OpenSnapshotFolder(path, snapshot, actualFolder);
                 };
                 _rows.Children.Add(map);
             }
-            var children = result.ChildFolders.ToDictionary(child => child.RelativePath, StringComparer.Ordinal);
-            foreach (var item in result.Entries)
-            {
-                children.TryGetValue(item.RelativePath, out var summary);
-                AddIndexRow(item, snapshot, summary);
-            }
+            AddBrowseTable(result, navigation, snapshot);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
         finally { End(cts); }
+    }
+
+    // Все три представления используют одну проверенную страницу и тот же checksum.
+    // Компоненты пути проверяются сервисом при переходе; не разрешаем пути на томе.
+    private void OpenSnapshotFolder(string path, VolumeFileIndexDescriptor snapshot, string activeFolder)
+    {
+        if (CanSelect && _browseMode && _descriptor == snapshot &&
+            string.Equals(_folder, activeFolder, StringComparison.Ordinal))
+            _ = BrowseAsync(0, path, snapshot);
+    }
+
+    private void AddNavigationTree(VolumeFileIndexNavigation navigation,
+        VolumeFileIndexBrowseResult page, VolumeFileIndexDescriptor snapshot)
+    {
+        var tree = new StackPanel { Spacing = 2 };
+        string current = page.CanonicalFolderPath!;
+        tree.Children.Add(Note(L("Ветка пути и наблюдаемые папки этой страницы. Родители проверяются при открытии.",
+            "Path branch and observed folders on this page. Ancestors are checked on open.")));
+        void AddNode(VolumeFileIndexNavigationNode node, int depth, bool isBranch)
+        {
+            string label = node.Label.Length == 0 ? L("Корень снимка", "Snapshot root") : node.Label;
+            var button = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = (node.IsCurrent ? "● " : isBranch ? "▾ " : "▸ ") + label,
+                    FontWeight = node.IsCurrent ? FontWeight.SemiBold : FontWeight.Normal,
+                    TextWrapping = TextWrapping.Wrap
+                },
+                Margin = new Thickness(Math.Min(depth, 5) * 12, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(5), IsEnabled = node.IsNavigable
+            };
+            button.Classes.Add("secondary-btn");
+            if (!node.IsCurrent && !node.IsNavigable)
+                ToolTip.SetTip(button, L("Неоднозначная папка. Переход недоступен.", "Ambiguous folder. Navigation unavailable."));
+            else ToolTip.SetTip(button, node.RelativePath.Length == 0 ? label : node.RelativePath);
+            button.Click += (_, _) => OpenSnapshotFolder(node.RelativePath, snapshot, current);
+            tree.Children.Add(button);
+        }
+        for (int i = 0; i < navigation.Branch.Count; i++)
+            AddNode(navigation.Branch[i], i, true);
+        foreach (var child in navigation.Children)
+            AddNode(child, navigation.Branch.Count, false);
+        if (navigation.Children.Count == 0)
+            tree.Children.Add(Note(L("На этой странице нет наблюдаемых дочерних папок.", "No observed child folders on this page.")));
+        _rows.Children.Add(new Expander
+        {
+            Header = L("Дерево папок · текущая ветка", "Folder tree · current branch"),
+            IsExpanded = false, Content = tree,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        });
+    }
+
+    private void AddBrowseTable(VolumeFileIndexBrowseResult page, VolumeFileIndexNavigation? navigation,
+        VolumeFileIndexDescriptor snapshot)
+    {
+        string current = page.CanonicalFolderPath!;
+        var children = page.ChildFolders.ToLookup(child => child.RelativePath, StringComparer.Ordinal);
+        var navigable = navigation?.Children.Where(child => child.IsNavigable)
+            .Select(child => child.RelativePath).ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+        var table = new StackPanel { Spacing = 3 };
+        Grid MakeRow(Control left, Control right)
+        {
+            var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+            grid.Children.Add(left);
+            Grid.SetColumn(right, 1);
+            grid.Children.Add(right);
+            return grid;
+        }
+        table.Children.Add(MakeRow(Note(L("Имя / тип", "Name / kind")), Note(L("Логический размер", "Logical length"))));
+        foreach (var entry in page.Entries)
+        {
+            string name = entry.RelativePath[(entry.RelativePath.LastIndexOf('/') + 1)..];
+            bool folder = entry.Kind == VolumeTraversalEntryKind.Directory;
+            VolumeFileIndexChildFolderSummary[] summary = folder ? children[entry.RelativePath].ToArray() : [];
+            long? bytes = folder ? summary.Length == 1 && !summary[0].Ambiguous ? summary[0].LogicalBytesByName : null : entry.LogicalBytes;
+            var entryLabel = new StackPanel { Spacing = 2 };
+            entryLabel.Children.Add(new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.SemiBold });
+            if (folder)
+            {
+                entryLabel.Children.Add(Note(navigable.Contains(entry.RelativePath)
+                    ? L("Папка", "Folder")
+                    : L("Папка · переход недоступен", "Folder · navigation unavailable")));
+                if (summary.Length == 1 && !summary[0].Ambiguous)
+                {
+                    var child = summary[0];
+                    string files = child.ObservedFiles?.ToString("N0") ?? "—";
+                    string folders = child.ObservedDirectories?.ToString("N0") ?? "—";
+                    entryLabel.Children.Add(Note(L($"Наблюдаемые потомки: {files} файлов, {folders} папок",
+                        $"Observed descendants: {files} file records, {folders} folder records") +
+                        (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"))));
+                }
+            }
+            else entryLabel.Children.Add(Note(L("Наблюдаемая файловая запись", "Observed file record")));
+            var right = Note(bytes is long value ? $"{value:N0} {L("Б", "B")}" : "—");
+            right.VerticalAlignment = VerticalAlignment.Center;
+            var row = MakeRow(entryLabel, right);
+            if (folder && navigable.Contains(entry.RelativePath))
+            {
+                var open = new Button
+                {
+                    Content = row, Padding = new Thickness(5),
+                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+                open.Classes.Add("secondary-btn");
+                open.Click += (_, _) => OpenSnapshotFolder(entry.RelativePath, snapshot, current);
+                table.Children.Add(open);
+            }
+            else table.Children.Add(new Border { Child = row, Padding = new Thickness(5) });
+        }
+        _rows.Children.Add(table);
     }
 
     private void AddIndexRow(VolumeFileIndexEntry item, VolumeFileIndexDescriptor snapshot,
@@ -698,6 +836,80 @@ internal sealed class VolumeFileIndexPanel : UserControl
             Background = new SolidColorBrush(Color.FromArgb(22, 120, 140, 180)) });
     }
 
+    private async Task PinBaselineAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount) return;
+        if (Begin(awaitingConfirmation: true) is not { } cts) return;
+        try
+        {
+            bool yes = await _dialogs.ConfirmAsync(L("Закрепить текущий снимок", "Pin current snapshot"),
+                L("Относительные пути и логические размеры текущего снимка будут сохранены в одном локальном эталоне (до 128 МиБ). Предыдущий эталон будет заменён, даже если он от другого тома. Файлы пользователя не читаются и не удаляются.",
+                  "Relative paths and logical lengths from the current snapshot will be retained in one local baseline (up to 128 MiB). Any previous baseline will be replaced, even if it is from another volume. User files are neither read nor deleted."),
+                L("Закрепить", "Pin"), L("Отмена", "Cancel"), false, cts.Token);
+            if (!AcceptConfirmation(yes, cts)) return;
+            ResetResults();
+            _status.Text = L("Проверка и сохранение эталона…", "Validating and saving baseline…");
+            var result = await _pinBaseline(volume, mount, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = result.Snapshot is { } snapshot
+                ? L("Эталон закреплён · ", "Baseline pinned · ") + Describe(snapshot)
+                : StatusText(result.Status);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
+    private async Task CompareBaselineAsync()
+    {
+        if (!CanSelect || _volume is not { } volume || _mount is not { } mount ||
+            _baselineAge.SelectedIndex < 0 || _baselineAge.SelectedIndex >= BaselineAgeDays.Length) return;
+        int age = BaselineAgeDays[_baselineAge.SelectedIndex];
+        if (Begin() is not { } cts) return;
+        try
+        {
+            ResetResults();
+            _status.Text = L("Проверка двух сохранённых снимков…", "Validating both saved snapshots…");
+            var result = await _compareBaseline(volume, mount, age, cts.Token);
+            if (!CanPublish(cts)) return;
+            _status.Text = result.Status switch
+            {
+                VolumeFileIndexStatus.Empty => L("Нужны текущий снимок и закреплённый эталон.", "A current snapshot and pinned baseline are required."),
+                VolumeFileIndexStatus.SnapshotChanged => L("Срок сравнения истёк или порядок дат снимков не подтверждён.", "Comparison age exceeded or snapshot dates could not be ordered."),
+                VolumeFileIndexStatus.LimitReached => L("Достигнут предел памяти сравнения (250 тыс. записей на снимок, 16 млн символов путей суммарно). Снимки сохранены без изменений.", "Comparison memory limit reached (250,000 records per snapshot, 16 million path characters in total). Saved snapshots are unchanged."),
+                _ => StatusText(result.Status)
+            };
+            if (result.Baseline is not { } baseline || result.Current is not { } current) return;
+            _status.Text = L("Сопоставлены сохранённые снимки одного тома.", "Compared saved snapshots of the same volume.");
+            _rows.Children.Add(Note(L($"Эталон: {Describe(baseline)}\nТекущий: {Describe(current)}",
+                $"Baseline: {Describe(baseline)}\nCurrent: {Describe(current)}")));
+            _rows.Children.Add(Note(result.CompleteCoverage
+                ? L("Оба обхода отметили полное покрытие. Это сравнение записей пути, типа и логической длины, не содержимого файлов или идентичности объектов.", "Both traversals reported complete coverage. This compares path, kind and logical length, not file contents or object identity.")
+                : L("Неполное покрытие: отсутствие пути в одном снимке не подтверждает создание или удаление. Разность размеров папок отражает только наблюдаемые записи.", "Partial coverage: a missing path in one snapshot does not confirm creation or deletion. Folder size differences reflect observed records only.")));
+            _rows.Children.Add(Note(L($"Только в эталоне: {result.OnlyBefore:N0} · только в текущем: {result.OnlyAfter:N0} · изменился тип/размер: {result.Changed:N0}",
+                $"Baseline only: {result.OnlyBefore:N0} · current only: {result.OnlyAfter:N0} · kind/length changed: {result.Changed:N0}")));
+            _rows.Children.Add(Note(L("Разница наблюдаемых логических сумм верхних папок (до 100 крупнейших изменений)", "Difference in observed logical totals of top-level folders (up to 100 largest changes)")));
+            foreach (var row in result.FolderChanges ?? [])
+                _rows.Children.Add(Note($"{row.Folder} · {row.BeforeLogicalBytes:N0} → {row.AfterLogicalBytes:N0} · {row.Delta:+#,0;-#,0;0} {L("Б логически", "logical B")}"));
+            _rows.Children.Add(Note(L("Примеры изменившихся записей (до 100 каждого вида, в порядке обхода)", "Examples of changed records (up to 100 per kind, in traversal order)")));
+            foreach (var row in result.Changes ?? [])
+            {
+                string kind = row.Change switch
+                {
+                    VolumeFileIndexChangeKind.OnlyBefore => L("Только в эталоне", "Baseline only"),
+                    VolumeFileIndexChangeKind.OnlyAfter => L("Только в текущем", "Current only"),
+                    _ => L("Размер/тип изменился", "Length/kind changed")
+                };
+                string EntryLabel(VolumeFileIndexEntry? entry) => entry == null ? "—" :
+                    entry.Kind == VolumeTraversalEntryKind.Directory ? L("папка", "folder") : $"{entry.LogicalBytes:N0} {L("Б", "B")}";
+                _rows.Children.Add(Note($"{kind} · {row.RelativePath} · {EntryLabel(row.Before)} → {EntryLabel(row.After)}"));
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
+        finally { End(cts); }
+    }
+
     private async Task ClearSnapshotAsync()
     {
         if (!Ready) return;
@@ -705,8 +917,8 @@ internal sealed class VolumeFileIndexPanel : UserControl
         try
         {
             bool yes = await _dialogs.ConfirmAsync(L("Удалить локальный снимок", "Clear local snapshot"),
-                L("Будут удалены только сохранённый индекс DiskPulse и его временный файл, не файлы на томах. Это нельзя отменить.",
-                  "Only the DiskPulse saved index and its temporary file will be removed, not files on volumes. This cannot be undone."),
+                L("Будут удалены только сохранённый индекс DiskPulse, закреплённый эталон и их временные файлы, не файлы на томах. Это нельзя отменить.",
+                  "Only the DiskPulse saved index, pinned baseline and their temporary files will be removed, not files on volumes. This cannot be undone."),
                 L("Удалить снимок", "Clear snapshot"), L("Отмена", "Cancel"), true, cts.Token);
             if (!AcceptConfirmation(yes, cts)) return;
             ResetResults();

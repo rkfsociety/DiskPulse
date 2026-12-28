@@ -21,6 +21,11 @@ public sealed class VolumeAnalysisView : UserControl
     private readonly Button _refresh = new();
     private readonly Button _start = new();
     private readonly Button _cancel = new();
+    private readonly Button _rootAllocation = new();
+    private readonly TextBlock _rootAllocationResult = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.9 };
+    private readonly IPulseDialogService? _dialogs;
+    private bool _awaitingAllocationConfirmation;
+    private bool _allocationInProgress;
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 6 };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
     private readonly StackPanel _results = new() { Spacing = 10 };
@@ -57,6 +62,7 @@ public sealed class VolumeAnalysisView : UserControl
         ModuleOperationAdmission? admission = null)
     {
         _admission = admission ?? new ModuleOperationAdmission();
+        _dialogs = hostContext?.Dialogs;
         if (selectedVolume is not null && selectedMount is not null &&
             IsEligibleMount(selectedVolume, selectedMount, OperatingSystem.IsWindows()))
             _preferredMount = Normalize(selectedMount);
@@ -90,6 +96,20 @@ public sealed class VolumeAnalysisView : UserControl
         content.Children.Add(title);
         content.Children.Add(description);
         content.Children.Add(Card(selection));
+        if (OperatingSystem.IsWindows() && _dialogs is not null)
+        {
+            _rootAllocation.Content = L("Выделено файлам непосредственно в корне (NTFS)", "Allocation reported for files directly in root (NTFS)");
+            _rootAllocation.Classes.Add("secondary-btn");
+            _rootAllocation.HorizontalAlignment = HorizontalAlignment.Left;
+            _rootAllocation.Click += (_, _) => _ = ObserveRootAllocationAsync();
+            var allocation = new StackPanel { Spacing = 6 };
+            allocation.Children.Add(Heading(L("Выделение файлов корня NTFS", "NTFS root file allocation"), 13));
+            allocation.Children.Add(Note(L("Отдельное ограниченное наблюдение метаданных файлов непосредственно в корне. Подкаталоги, дополнительные потоки и метаданные файловой системы не включаются. Не физический объём всего диска.",
+                "Separate bounded metadata observation of files directly in the root. Subdirectories, alternate streams and file-system metadata are excluded. Not the physical usage of the entire disk.")));
+            allocation.Children.Add(_rootAllocation);
+            allocation.Children.Add(_rootAllocationResult);
+            content.Children.Add(Card(allocation));
+        }
         if (OperatingSystem.IsWindows() && hostContext is not null)
         {
             // Каталог индекса создаётся только при явном подтверждённом построении.
@@ -178,6 +198,20 @@ public sealed class VolumeAnalysisView : UserControl
                         VolumeFileIndexStatus.RecoveryRequired => L("Неизвестный файл сохранён и не удалён.", "An unknown file was preserved and not deleted."),
                         _ => L("Не удалось полностью очистить индекс. Повторите проверку.", "Index could not be fully cleared. Check again.")
                     };
+                }, ct),
+                (volume, mount, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFileIndexWriteResult(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .PinBaselineVolumeAsync(volume, mount, confirmed: true, cancellationToken: ct);
+                }, ct),
+                (volume, mount, ageDays, ct) => Task.Run(async () =>
+                {
+                    var folderState = ExistingIndexDirectory(indexDirectory);
+                    if (folderState is not null) return new VolumeFileIndexComparison(folderState.Value);
+                    return await VolumeFileIndexService.FromDataDirectory(indexDirectory)
+                        .CompareBaselineVolumeAsync(volume, mount, ageDays, ct);
                 }, ct));
             _indexPanel.BusyChanged += OnIndexBusyChanged;
             content.Children.Add(Card(_indexPanel));
@@ -195,13 +229,16 @@ public sealed class VolumeAnalysisView : UserControl
         _cancel.Click += (_, _) =>
         {
             _activeScan?.Cancel();
-            _status.Text = L("Остановка…", "Stopping…");
+            if (_allocationInProgress)
+                _rootAllocationResult.Text = L("Остановка наблюдения…", "Stopping observation…");
+            else _status.Text = L("Остановка…", "Stopping…");
             UpdateControls();
         };
         _mounts.SelectionChanged += (_, _) =>
         {
             if (_updatingMounts || _activeScan is not null) return;
             _results.Children.Clear();
+            _rootAllocationResult.Text = "";
             _preferredMount = (_mounts.SelectedItem as MountChoice)?.Path;
             _status.Text = _preferredMount is null
                 ? L("Выберите том для анализа.", "Select a volume to analyze.")
@@ -219,7 +256,7 @@ public sealed class VolumeAnalysisView : UserControl
         DetachedFromVisualTree += (_, _) =>
         {
             // Не отменяем начатый пользователем анализ и не сбрасываем отчёт.
-            _lifetime.Detach();
+            _lifetime.Detach(_awaitingAllocationConfirmation ? _activeScan : null);
             UpdateControls();
         };
         UpdateControls();
@@ -233,6 +270,7 @@ public sealed class VolumeAnalysisView : UserControl
         _generation++;
         _indexPanel?.DisposeResources();
         _results.Children.Clear();
+        _rootAllocationResult.Text = "";
         UpdateControls();
     }
 
@@ -296,6 +334,8 @@ public sealed class VolumeAnalysisView : UserControl
         bool idle = Idle;
         _refresh.IsEnabled = idle;
         _start.IsEnabled = idle && Selected is not null && _admission.CanAnalyze;
+        _rootAllocation.IsEnabled = idle && OperatingSystem.IsWindows() && _dialogs is not null &&
+            _admission.CanAnalyze && Selected is { } choice && IsEligibleRootAllocation(choice.Volume, choice.Path);
         _admissionNotice.IsVisible = _admission.MutationActive;
         _mounts.IsEnabled = idle;
         _cancel.IsEnabled = _lifetime.IsAttached && !_lifetime.IsDisposed && _activeScan is { IsCancellationRequested: false };
@@ -312,6 +352,7 @@ public sealed class VolumeAnalysisView : UserControl
         using var cts = new CancellationTokenSource();
         _activeRead = cts;
         _results.Children.Clear();
+        _rootAllocationResult.Text = "";
         _status.Text = L("Чтение сведений о локальных томах…", "Reading local volume metadata…");
         _updatingMounts = true;
         _mounts.ItemsSource = null;
@@ -411,6 +452,90 @@ public sealed class VolumeAnalysisView : UserControl
             admission.Dispose();
             UpdateControls();
         }
+    }
+
+    public static bool IsEligibleRootAllocation(VolumeInventoryEntry volume, string mount) =>
+        volume.Kind == VolumeInventoryKind.Fixed &&
+        string.Equals(volume.FileSystem, "NTFS", StringComparison.OrdinalIgnoreCase) &&
+        VolumeCapacityHistoryService.TryGetVolumeKey(volume, out _) &&
+        IsEligibleMount(volume, mount, windows: true);
+
+    private async Task ObserveRootAllocationAsync()
+    {
+        if (!Idle || !OperatingSystem.IsWindows() || _dialogs is null ||
+            Selected is not { } choice || !IsEligibleRootAllocation(choice.Volume, choice.Path)) return;
+        using var admission = _admission.TryEnterAnalysis();
+        if (admission is null) return;
+        long generation = ++_generation;
+        using var cts = new CancellationTokenSource();
+        _activeScan = cts;
+        _awaitingAllocationConfirmation = true;
+        _allocationInProgress = true;
+        try
+        {
+            UpdateControls();
+            bool yes = await _dialogs.ConfirmAsync(L("Наблюдать выделение файлов корня", "Observe root file allocation"),
+                L($"Том {choice.Path}: только ограниченное чтение метаданных непосредственно в корне NTFS, без содержимого файлов, подкаталогов, изменений или сохранения снимка. Не измеряет физический объём всего диска. Продолжить?",
+                  $"Volume {choice.Path}: limited metadata-only observation directly in the NTFS root, without file contents, subdirectories, changes, or a saved snapshot. This does not measure total physical disk usage. Continue?"),
+                L("Начать наблюдение", "Observe"), L("Отмена", "Cancel"), false, cts.Token);
+            if (!yes || !_lifetime.CanAcceptConfirmation(_activeScan, cts) || generation != _generation) return;
+            _awaitingAllocationConfirmation = false;
+            _rootAllocationResult.Text = L("Чтение метаданных корня…", "Reading root metadata…");
+            var result = await _analysis.ObserveRootFileAllocationAsync(choice.Volume, choice.Path,
+                explicitConsent: true, cancellationToken: cts.Token);
+            if (cts.IsCancellationRequested && !_lifetime.IsDisposed &&
+                ReferenceEquals(_activeScan, cts) && generation == _generation)
+            {
+                _rootAllocationResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+                return;
+            }
+            if (!_lifetime.CanPublish(_activeScan, cts) || generation != _generation) return;
+            _rootAllocationResult.Text = FormatRootAllocation(result);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            if (!_lifetime.IsDisposed && ReferenceEquals(_activeScan, cts) && generation == _generation && !_awaitingAllocationConfirmation)
+                _rootAllocationResult.Text = L("Наблюдение отменено.", "Observation cancelled.");
+        }
+        catch (Exception)
+        {
+            if (_lifetime.CanPublish(_activeScan, cts) && generation == _generation)
+                _rootAllocationResult.Text = L("Сведения о выделении недоступны.", "Allocation unavailable.");
+        }
+        finally
+        {
+            _awaitingAllocationConfirmation = false;
+            _allocationInProgress = false;
+            if (ReferenceEquals(_activeScan, cts)) _activeScan = null;
+            admission.Dispose();
+            UpdateControls();
+        }
+    }
+
+    /// <summary>Форматирует только реально сообщённое NTFS выделение и его область наблюдения.</summary>
+    public static string FormatRootAllocation(VolumeRootAllocationResult result)
+    {
+        if (result.Status != VolumeRootAllocationStatus.Observed)
+            return result.Status switch
+            {
+                VolumeRootAllocationStatus.Cancelled => L("Наблюдение отменено.", "Observation cancelled."),
+                VolumeRootAllocationStatus.Busy => L("Анализ уже выполняется.", "Analysis already running."),
+                VolumeRootAllocationStatus.LimitReached => L("Достигнут предел наблюдения. Итог неизвестен.", "Observation limit reached. Total unknown."),
+                VolumeRootAllocationStatus.Unsupported => L("Поддерживаются только подтверждённые локальные корни NTFS.", "Only confirmed local NTFS roots are supported."),
+                _ => L("Сведения недоступны или принадлежность данных не подтверждена.", "Data unavailable or identity unverified.")
+            };
+        string Size(long? bytes) => bytes is >= 0 ? Capacity(bytes.Value) : "—";
+        string Count(int? count) => count?.ToString("N0") ?? "—";
+        string observed = result.ObservedAtUtc is { } time ? time.ToLocalTime().ToString("g") : "—";
+        return L($"Выделено файлам непосредственно в корне (NTFS, без подкаталогов): {Size(result.CompleteObservedRootFileAllocationBytes)}",
+            $"Allocation reported for files directly in root (NTFS, excluding subdirectories): {Size(result.CompleteObservedRootFileAllocationBytes)}") +
+            "\n" + L($"Известное выделение наблюдаемых уникальных файлов: {Size(result.KnownReportedAllocationBytes)} · данные {(result.CompleteObservedRootFileAllocationBytes.HasValue ? "в наблюдаемой области" : "неполные")}",
+                $"Known allocation of observed distinct files: {Size(result.KnownReportedAllocationBytes)} · {(result.CompleteObservedRootFileAllocationBytes.HasValue ? "within observed scope" : "partial data")}") +
+            "\n" + L($"Записи файлов: {Count(result.FileEntries)} · уникальные наблюдаемые файлы: {Count(result.ObservedUniqueFiles)} · размер известен: {Count(result.KnownAllocationFiles)} · неизвестен: {Count(result.UnknownAllocationFiles)}",
+                $"File records: {Count(result.FileEntries)} · distinct observed files: {Count(result.ObservedUniqueFiles)} · allocation known: {Count(result.KnownAllocationFiles)} · unknown: {Count(result.UnknownAllocationFiles)}") +
+            "\n" + L($"Пропущенные небезопасные записи: {Count(result.SkippedUnsafeEntries)} · папки не включены: {Count(result.DirectoryEntriesNotIncluded)} · измерено: {observed}",
+                $"Skipped unsafe entries: {Count(result.SkippedUnsafeEntries)} · folders excluded: {Count(result.DirectoryEntriesNotIncluded)} · observed: {observed}") +
+            "\n" + L("Не физически уникальные блоки тома, не объём освобождения при удалении.", "Not physically unique volume blocks or reclaimable bytes.");
     }
 
     private void RenderResult(VolumeAnalysisResult result, string mount)

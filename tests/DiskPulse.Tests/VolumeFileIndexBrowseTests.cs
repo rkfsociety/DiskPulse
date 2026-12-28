@@ -747,6 +747,47 @@ public sealed class VolumeFileIndexBrowseTests : IDisposable
         Assert.Null(corrupt.Snapshot);
     }
 
+    [Fact]
+    public async Task LinkedNavigationProjectsVerifiedPageAndChecksAncestorOnExplicitOpen()
+    {
+        await Save([Dir("a"), Dir("a/b"), Dir("a/b/c"), FileRow("a/b/c/f", 4),
+            Dir("a/b/d"), FileRow("a/b/x", 2), Dir("sibling")]);
+        byte[] before = File.ReadAllBytes(Primary);
+        var page = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "a/b", 2);
+        var navigation = Assert.IsType<VolumeFileIndexNavigation>(VolumeFileIndexNavigation.Project(page));
+        Assert.Equal(new[] { "", "a", "a/b" }, navigation.Branch.Select(node => node.RelativePath));
+        Assert.True(navigation.Branch[^1].IsCurrent);
+        Assert.False(navigation.Branch[^1].IsNavigable);
+        Assert.All(navigation.Branch.Take(2), node => Assert.True(node.IsNavigable));
+        Assert.Equal(new[] { "a/b/c", "a/b/d" }, navigation.Children.Select(node => node.RelativePath));
+        Assert.All(navigation.Children, node => Assert.True(node.IsNavigable));
+        var selected = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, navigation.Children[0].RelativePath);
+        Assert.Equal(page.Snapshot, selected.Snapshot);
+        Assert.Equal(4L, selected.DirectObservedLogicalBytes);
+        Assert.Equal("a/b/c/f", Assert.Single(selected.Entries).RelativePath);
+        var ancestor = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, navigation.Branch[1].RelativePath);
+        Assert.Equal(page.Snapshot, ancestor.Snapshot);
+        Assert.Equal("a", ancestor.CanonicalFolderPath);
+        Assert.Equal(before, File.ReadAllBytes(Primary));
+        var secondPage = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "a/b", 2, 2);
+        Assert.Empty(VolumeFileIndexNavigation.Project(secondPage)!.Children);
+        Assert.Equal("a/b/x", Assert.Single(secondPage.Entries).RelativePath);
+    }
+
+    [Fact]
+    public async Task LinkedNavigationDoesNotEnableAmbiguousOrUnverifiedFolders()
+    {
+        await Save([Dir("Case"), Dir("case"), Dir("Unique")], VolumeTraversalEndReason.EntryLimit);
+        var page = await Service.BrowsePageWithChildFoldersAsync(Entry(), Mount, Inventory, "");
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, page.Status);
+        var nav = Assert.IsType<VolumeFileIndexNavigation>(VolumeFileIndexNavigation.Project(page));
+        Assert.False(Assert.Single(nav.Children, node => node.RelativePath == "Case").IsNavigable);
+        Assert.False(Assert.Single(nav.Children, node => node.RelativePath == "case").IsNavigable);
+        Assert.True(Assert.Single(nav.Children, node => node.RelativePath == "Unique").IsNavigable);
+        Assert.Null(VolumeFileIndexNavigation.Project(VolumeFileIndexBrowseResult.Unavailable(VolumeFileIndexStatus.Corrupt)));
+        Assert.False(VolumeFileIndexNavigation.Project(page with { ChildFolders = [] })!.Children.Any(node => node.IsNavigable));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);

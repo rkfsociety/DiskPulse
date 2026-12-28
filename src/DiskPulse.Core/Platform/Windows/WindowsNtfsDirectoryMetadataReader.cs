@@ -42,6 +42,30 @@ internal static class WindowsNtfsDirectoryMetadataReader
         finally { if (held) retainedDirectory.DangerousRelease(); }
     }
 
+    /// <summary>
+    /// Наблюдение AllocationSize непосредственных дочерних файлов без их открытия.
+    /// Требования к уже удерживаемому родителю и курсору те же, что для FindExactChild.
+    /// Результат не является физическим размером или основанием для очистки.
+    /// </summary>
+    internal static WindowsDirectoryAllocationResult ObserveFileAllocation(
+        SafeFileHandle retainedDirectory, string confirmedVolumeGuidRoot,
+        WindowsNtfsDirectoryState expectedParent, bool explicitConsent, CancellationToken token = default)
+    {
+        if (!explicitConsent) return new(WindowsDirectoryLookupStatus.ConsentRequired);
+        if (!IsGuidRoot(confirmedVolumeGuidRoot) || retainedDirectory.IsInvalid || retainedDirectory.IsClosed)
+            return new(WindowsDirectoryLookupStatus.ParentUnavailable);
+        if (token.IsCancellationRequested) return new(WindowsDirectoryLookupStatus.Cancelled);
+        bool held = false;
+        try
+        {
+            retainedDirectory.DangerousAddRef(ref held);
+            using var source = new NativeBatchSource(retainedDirectory.DangerousGetHandle(), confirmedVolumeGuidRoot);
+            return WindowsDirectoryAllocationObservation.Read(source, expectedParent, token);
+        }
+        catch (ObjectDisposedException) { return new(WindowsDirectoryLookupStatus.ParentUnavailable); }
+        finally { if (held) retainedDirectory.DangerousRelease(); }
+    }
+
     /// <summary>Состояние уже проверенного родителя; не доказывает безопасное приобретение handle.</summary>
     internal static bool TryReadVerifiedState(SafeFileHandle retainedDirectory, string confirmedVolumeGuidRoot,
         out WindowsNtfsDirectoryState state)

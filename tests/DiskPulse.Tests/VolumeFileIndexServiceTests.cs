@@ -588,6 +588,138 @@ public sealed class VolumeFileIndexServiceTests : IDisposable
         Assert.Equal(VolumeFileIndexStatus.Empty, (await service.ClearAsync(true)).Status);
     }
 
+    [Fact]
+    public async Task PinnedBaselineComparesOnlyObservedNamesAndLogicalMetadataWithoutRescan()
+    {
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save([
+            DirectoryRow("photos"), FileRow("photos/old.png", 9),
+            FileRow("photos/growing.png", 5), FileRow("photos/Same.txt", 3)
+        ])).Status);
+        string baseline = Primary + ".baseline";
+        Assert.Equal(VolumeFileIndexStatus.ConsentRequired,
+            (await Service.PinBaselineAsync(Entry(), Mount, Inventory, false)).Status);
+        Assert.False(File.Exists(baseline));
+        var pin = await Service.PinBaselineAsync(Entry(), Mount, Inventory, true);
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, pin.Status);
+        byte[] retained = File.ReadAllBytes(baseline);
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save([
+            DirectoryRow("photos"), FileRow("photos/new.png", 11),
+            FileRow("photos/growing.png", 15), FileRow("photos/Same.txt", 3)
+        ])).Status);
+        var result = await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 30);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete, result.Status);
+        Assert.True(result.CompleteCoverage);
+        Assert.Equal(1L, result.OnlyBefore);
+        Assert.Equal(1L, result.OnlyAfter);
+        Assert.Equal(1L, result.Changed);
+        Assert.Equal("photos/old.png", Assert.Single(result.Changes!, r => r.Change == VolumeFileIndexChangeKind.OnlyBefore).RelativePath);
+        Assert.Equal("photos/new.png", Assert.Single(result.Changes!, r => r.Change == VolumeFileIndexChangeKind.OnlyAfter).RelativePath);
+        Assert.Equal("photos/growing.png", Assert.Single(result.Changes!, r => r.Change == VolumeFileIndexChangeKind.SizeOrKindChanged).RelativePath);
+        var growth = Assert.Single(result.FolderChanges!);
+        Assert.Equal("photos", growth.Folder);
+        Assert.Equal(17L, growth.BeforeLogicalBytes);
+        Assert.Equal(29L, growth.AfterLogicalBytes);
+        Assert.Equal(12L, growth.Delta);
+        Assert.Equal(pin.Snapshot, result.Baseline);
+        Assert.Equal(retained, File.ReadAllBytes(baseline));
+    }
+
+    [Fact]
+    public async Task ComparisonDoesNotTreatPartialCoverageOrCaseSensitiveNamesAsDeletionOrIdentity()
+    {
+        Assert.Equal(VolumeFileIndexStatus.SavedComplete, (await Save([
+            FileRow("folder/A", 9), FileRow("folder/a", 4)
+        ])).Status);
+        await Service.PinBaselineAsync(Entry(), Mount, Inventory, true);
+        Assert.Equal(VolumeFileIndexStatus.SavedPartial,
+            (await Service.SaveAsync(Entry(), Mount, Inventory, Producer([
+                FileRow("folder/A", 9), DirectoryRow("folder/a")
+            ], VolumeTraversalEndReason.EntryLimit))).Status);
+        var partial = await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 7);
+        Assert.Equal(VolumeFileIndexStatus.AvailablePartial, partial.Status);
+        Assert.False(partial.CompleteCoverage);
+        Assert.Equal(1L, partial.Changed);
+        Assert.Equal("folder/a", Assert.Single(partial.Changes!).RelativePath);
+        Assert.Equal(0L, partial.OnlyBefore);
+        Assert.Equal(0L, partial.OnlyAfter);
+        Assert.Equal(-4L, Assert.Single(partial.FolderChanges!).Delta);
+    }
+
+    [Fact]
+    public async Task ComparisonRefusesDifferentVolumeCorruptionAmbiguousPathsAndCancellation()
+    {
+        await Save([FileRow("same", 1)]);
+        await Service.PinBaselineAsync(Entry(), Mount, Inventory, true);
+        var other = Entry(VolumeB);
+        VolumeInventorySnapshot OtherInventory(CancellationToken _) => new(DateTimeOffset.Now, [other], true);
+        await Service.SaveAsync(other, Mount, OtherInventory, Producer([FileRow("same", 2)]));
+        var mismatch = await Service.CompareBaselineAsync(other, Mount, OtherInventory, 30);
+        Assert.Equal(VolumeFileIndexStatus.VolumeMismatch, mismatch.Status);
+        Assert.Null(mismatch.Changes);
+        await Save([FileRow("same", 2), FileRow("same", 3)]);
+        var ambiguous = await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 30);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt, ambiguous.Status);
+        Assert.Null(ambiguous.Changes);
+        await Save([FileRow("same", 2)]);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        Assert.Equal(VolumeFileIndexStatus.Cancelled,
+            (await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 30, cts.Token)).Status);
+        string baseline = Primary + ".baseline";
+        byte[] corrupted = File.ReadAllBytes(baseline);
+        corrupted[^1] ^= 1;
+        File.WriteAllBytes(baseline, corrupted);
+        Assert.Equal(VolumeFileIndexStatus.Corrupt,
+            (await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 90)).Status);
+    }
+
+    [Fact]
+    public async Task ComparisonHonorsSelectedAgeWithoutDeletingBaseline()
+    {
+        await Save([FileRow("same", 1)]);
+        await Service.PinBaselineAsync(Entry(), Mount, Inventory, true);
+        string baseline = Primary + ".baseline";
+        byte[] aged = File.ReadAllBytes(baseline);
+        // DPFI0002: последние восемь проверяемых байтов перед SHA-256 — время UTC снимка.
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(
+            aged.AsSpan(aged.Length - 40, 8), DateTimeOffset.UtcNow.AddDays(-8).ToUnixTimeMilliseconds());
+        System.Security.Cryptography.SHA256.HashData(aged.AsSpan(0, aged.Length - 32))
+            .AsSpan().CopyTo(aged.AsSpan(aged.Length - 32));
+        File.WriteAllBytes(baseline, aged);
+        Assert.Equal(VolumeFileIndexStatus.SnapshotChanged,
+            (await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 7)).Status);
+        Assert.Equal(VolumeFileIndexStatus.AvailableComplete,
+            (await Service.CompareBaselineAsync(Entry(), Mount, Inventory, 30)).Status);
+        Assert.Equal(aged, File.ReadAllBytes(baseline));
+    }
+
+    [Fact]
+    public async Task BaselineRecoveryAndExplicitClearPreserveForeignFilesAndDoNotTouchCurrentOnFailure()
+    {
+        string dedicated = Path.Combine(_directory, "file-index");
+        Directory.CreateDirectory(dedicated);
+        var service = VolumeFileIndexService.FromDataDirectory(dedicated);
+        await service.SaveAsync(Entry(), Mount, Inventory, Producer([FileRow("one", 1)]));
+        await service.PinBaselineAsync(Entry(), Mount, Inventory, true);
+        string primary = Path.Combine(dedicated, "volume-file-index.v1");
+        string baseline = primary + ".baseline";
+        byte[] before = File.ReadAllBytes(baseline);
+        string pending = baseline + ".pending";
+        File.WriteAllText(pending, "foreign");
+        await service.SaveAsync(Entry(), Mount, Inventory, Producer([FileRow("two", 2)]));
+        Assert.Equal(VolumeFileIndexStatus.RecoveryRequired,
+            (await service.PinBaselineAsync(Entry(), Mount, Inventory, true)).Status);
+        Assert.Equal(before, File.ReadAllBytes(baseline));
+        Assert.Equal(VolumeFileIndexStatus.RecoveryRequired, (await service.ClearAsync(true)).Status);
+        Assert.Equal("foreign", File.ReadAllText(pending));
+        Assert.True(File.Exists(primary));
+        File.Copy(baseline, pending, true);
+        Assert.Equal(VolumeFileIndexStatus.Cleared, (await service.ClearAsync(true)).Status);
+        Assert.False(File.Exists(primary));
+        Assert.False(File.Exists(baseline));
+        Assert.False(File.Exists(pending));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);

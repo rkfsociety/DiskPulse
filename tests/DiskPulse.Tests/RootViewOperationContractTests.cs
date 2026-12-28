@@ -118,12 +118,16 @@ public sealed class RootViewOperationContractTests
         Assert.Contains("measure.Click += async (_, _) => await LoadWindowsTemperatureAsync", source);
         string mapping = Section(source, "private async Task LoadMappingAsync", "private async Task LoadTemperatureAsync");
         Assert.DoesNotContain("_windowsTemperature.ReadAsync", mapping);
+        Assert.DoesNotContain("_windowsTemperature.ReadDiagnosticsAsync", mapping);
         string temperature = Section(source, "private async Task LoadWindowsTemperatureAsync", "private static string Capacity");
-        Assert.Contains("_windowsTemperature.ReadAsync(volume.LogicalId, disk, cts.Token)", temperature);
+        Assert.Contains("_windowsTemperature.ReadDiagnosticsAsync(volume.LogicalId, disk, cts.Token)", temperature);
+        Assert.Contains("resultText.Text = FormatWindowsDiagnostics(result)", temperature);
         Assert.Contains("generation != _snapshotGeneration", temperature);
         Assert.Contains("WindowsDiskTemperatureStatus.Observed", temperature);
         Assert.Contains("result.Sensors.Select", temperature);
-        Assert.Contains("Health and wear: —", temperature);
+        Assert.Contains("SMART and endurance: —", temperature);
+        Assert.Contains("result.Health is { } health", temperature);
+        Assert.Contains("not a health guarantee", temperature);
         Assert.DoesNotContain("Process.Start(", temperature);
     }
 
