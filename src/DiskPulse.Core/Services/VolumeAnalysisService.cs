@@ -81,15 +81,18 @@ public sealed class VolumeAnalysisService
 {
     private readonly VolumeTraversalService _traversal;
     private readonly Func<IDisposable?> _tryAcquire;
+    private readonly Func<VolumeInventoryEntry, string, CancellationToken, VolumeRootAllocationResult> _observeRoot;
 
     public VolumeAnalysisService() : this(new VolumeTraversalService(),
         () => StandaloneInstanceLease.TryAcquire(StandaloneInstanceLease.InstanceName + ".VolumeAnalysis")) { }
 
     // Synthetic tests can supply an independent in-memory lease (no OS or user files).
-    internal VolumeAnalysisService(VolumeTraversalService traversal, Func<IDisposable?>? tryAcquire = null)
+    internal VolumeAnalysisService(VolumeTraversalService traversal, Func<IDisposable?>? tryAcquire = null,
+        Func<VolumeInventoryEntry, string, CancellationToken, VolumeRootAllocationResult>? observeRoot = null)
     {
         _traversal = traversal ?? throw new ArgumentNullException(nameof(traversal));
         _tryAcquire = tryAcquire ?? (() => new NoopLease());
+        _observeRoot = observeRoot ?? ObserveRootPlatform;
     }
 
     private sealed class NoopLease : IDisposable { public void Dispose() { } }
@@ -106,6 +109,40 @@ public sealed class VolumeAnalysisService
             using var lease = _tryAcquire() ?? throw new VolumeAnalysisBusyException();
             return AnalyzeCoreAsync(volumeRoot, limits, cancellationToken, progress).GetAwaiter().GetResult();
         }, cancellationToken);
+
+    /// <summary>
+    /// Отдельный явно разрешённый запрос только AllocationSize файлов прямо
+    /// в корне выбранного Fixed NTFS. Не подменяет логический анализ и не
+    /// запускается автоматически; неизвестный объём остаётся неизвестным.
+    /// </summary>
+    public Task<VolumeRootAllocationResult> ObserveRootFileAllocationAsync(
+        VolumeInventoryEntry selectedVolume, string selectedDriveRoot, bool explicitConsent,
+        CancellationToken cancellationToken = default)
+    {
+        if (!explicitConsent)
+            return Task.FromResult(new VolumeRootAllocationResult(VolumeRootAllocationStatus.ConsentRequired));
+        ArgumentNullException.ThrowIfNull(selectedVolume);
+        if (!OperatingSystem.IsWindows() ||
+            !WindowsRootAllocationSelection.TryPlan(selectedVolume, selectedDriveRoot, out _, out _))
+            return Task.FromResult(new VolumeRootAllocationResult(VolumeRootAllocationStatus.Unsupported));
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromResult(new VolumeRootAllocationResult(VolumeRootAllocationStatus.Cancelled));
+        return Task.Run(() =>
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return new VolumeRootAllocationResult(VolumeRootAllocationStatus.Cancelled);
+            // Общая блокировка не допускает параллельного обхода или создания
+            // снимка. Никаких запросов к Native API до явного согласия.
+            using var lease = _tryAcquire();
+            if (lease is null)
+                return new VolumeRootAllocationResult(VolumeRootAllocationStatus.Busy);
+            return _observeRoot(selectedVolume, selectedDriveRoot, cancellationToken);
+        });
+    }
+
+    private static VolumeRootAllocationResult ObserveRootPlatform(VolumeInventoryEntry selected, string root, CancellationToken token) =>
+        OperatingSystem.IsWindows() ? WindowsRootDirectoryAllocation.Observe(selected, root, token)
+            : new(VolumeRootAllocationStatus.Unsupported);
 
     private async Task<VolumeAnalysisResult> AnalyzeCoreAsync(string volumeRoot,
         VolumeTraversalLimits? limits, CancellationToken cancellationToken, IProgress<VolumeAnalysisProgress>? progress)

@@ -179,8 +179,16 @@ public sealed class VolumeAnalysisViewContractTests
         Assert.Contains("by path, not physical allocation", panel);
         Assert.Contains("partial data", panel);
         Assert.Contains("BrowseVolumeWithChildFoldersAsync(volume, mount, folder", source);
-        Assert.Contains("result.ChildFolders.ToDictionary", panel);
-        Assert.Contains("AddIndexRow(item, snapshot, summary)", panel);
+        Assert.Contains("page.ChildFolders.ToLookup", panel);
+        Assert.Contains("VolumeFileIndexNavigation.Project(result)", panel);
+        Assert.Contains("AddNavigationTree(navigation, result, snapshot)", panel);
+        Assert.Contains("AddBrowseTable(result, navigation, snapshot)", panel);
+        Assert.Contains("OpenSnapshotFolder(node.RelativePath, snapshot, current)", panel);
+        Assert.Contains("OpenSnapshotFolder(entry.RelativePath, snapshot, current)", panel);
+        Assert.Contains("OpenSnapshotFolder(path, snapshot, actualFolder)", panel);
+        Assert.Contains("navigation?.Children.Any(node => node.IsNavigable && node.RelativePath == path) == true", panel);
+        Assert.Contains("string.Equals(_folder, activeFolder, StringComparison.Ordinal)", panel);
+        Assert.Contains("_descriptor == snapshot", panel);
         Assert.Contains("child.LogicalBytesByName is long logical", panel);
         Assert.Contains("child.ObservedFiles?.ToString", panel);
         Assert.Contains("childSummary?.Ambiguous != true", panel);
@@ -238,6 +246,52 @@ public sealed class VolumeAnalysisViewContractTests
     }
 
     [Fact]
+    public void RootAllocationSelectionAndFormatDoNotInventWholeDiskUsage()
+    {
+        var local = Entry(["C:\\"], VolumeInventoryKind.Fixed, VolumeInventoryAvailability.Available) with
+        { LogicalId = @"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\" };
+        Assert.True(VolumeAnalysisView.IsEligibleRootAllocation(local, "C:\\"));
+        Assert.False(VolumeAnalysisView.IsEligibleRootAllocation(local with { FileSystem = "exFAT" }, "C:\\"));
+        Assert.False(VolumeAnalysisView.IsEligibleRootAllocation(local with { Kind = VolumeInventoryKind.Removable }, "C:\\"));
+        Assert.False(VolumeAnalysisView.IsEligibleRootAllocation(local, "D:\\"));
+        Assert.False(VolumeAnalysisView.IsEligibleRootAllocation(local with { LogicalId = "synthetic" }, "C:\\"));
+        var result = new VolumeRootAllocationResult(VolumeRootAllocationStatus.Observed)
+        {
+            KnownReportedAllocationBytes = 1024,
+            KnownAllocationFiles = 1, UnknownAllocationFiles = 2,
+            DirectoryEntriesNotIncluded = 42
+        };
+        string partial = VolumeAnalysisView.FormatRootAllocation(result);
+        Assert.EndsWith("—", partial.Split('\n')[0]);
+        Assert.Contains("42", partial);
+        string observed = VolumeAnalysisView.FormatRootAllocation(result with
+        { CompleteObservedRootFileAllocationBytes = 1024 });
+        Assert.DoesNotContain("—", observed.Split('\n')[0]);
+    }
+
+    [Fact]
+    public void RootAllocationIsAnExplicitSeparateBoundedObservation()
+    {
+        string source = Source();
+        Assert.Contains("_rootAllocation.Click += (_, _) => _ = ObserveRootAllocationAsync()", source);
+        int start = source.IndexOf("private async Task ObserveRootAllocationAsync()", StringComparison.Ordinal);
+        int format = source.IndexOf("public static string FormatRootAllocation(", StringComparison.Ordinal);
+        Assert.True(start > 0 && format > start);
+        string operation = source[start..format];
+        Assert.Contains("_dialogs.ConfirmAsync", operation);
+        Assert.Contains("_lifetime.CanAcceptConfirmation(_activeScan, cts)", operation);
+        Assert.Contains("_analysis.ObserveRootFileAllocationAsync(choice.Volume, choice.Path", operation);
+        Assert.Contains("explicitConsent: true, cancellationToken: cts.Token", operation);
+        Assert.Contains("_lifetime.CanPublish(_activeScan, cts)", operation);
+        Assert.Contains("_admission.TryEnterAnalysis()", operation);
+        Assert.DoesNotContain("ObserveRootFileAllocationAsync(", source[..start]);
+        Assert.Contains("CompleteObservedRootFileAllocationBytes", source);
+        Assert.Contains("KnownReportedAllocationBytes", source);
+        Assert.Contains("DirectoryEntriesNotIncluded", source);
+        Assert.Contains("Not physically unique volume blocks or reclaimable bytes.", source);
+    }
+
+    [Fact]
     public void AnalysisRequiresStartAndNeverPublishesLateOrCancelledReports()
     {
         string source = Source();
@@ -264,7 +318,7 @@ public sealed class VolumeAnalysisViewContractTests
         int dispose = source.IndexOf("public void DisposeResources()", StringComparison.Ordinal);
         Assert.True(detach > 0 && dispose > detach);
         string hidden = source[detach..dispose];
-        Assert.Contains("_lifetime.Detach();", hidden);
+        Assert.Contains("_lifetime.Detach(_awaitingAllocationConfirmation ? _activeScan : null);", hidden);
         Assert.DoesNotContain(".Cancel()", hidden);
         Assert.DoesNotContain("_results.Children.Clear()", hidden);
         Assert.DoesNotContain("ReloadVolumesAsync()", hidden);

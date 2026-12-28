@@ -158,6 +158,7 @@ public sealed class WindowsDiskTemperatureServiceTests
         Assert.Equal(WindowsDiskTemperatureStatus.Observed, result.Status);
         Assert.NotNull(result.Health);
         Assert.Empty(result.Sensors);
+        Assert.Null(result.StableHistoryKey); // флаг PAGE83 отсутствует, история запрещена
         Assert.Equal(1, fake.HealthReads);
     }
 
@@ -190,6 +191,57 @@ public sealed class WindowsDiskTemperatureServiceTests
         Assert.Equal(0, fake.HealthReads);
     }
 
+    [Fact]
+    public void Diagnostics_HistoryKeyRequiresStablePage83Identity()
+    {
+        var fake = new Source { Page83 = true, Health = WindowsNvmeHealthQueryTests.ParseFixture() };
+        var first = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.NotNull(first.StableHistoryKey);
+        Assert.Equal(64, first.StableHistoryKey.Length);
+        Assert.DoesNotContain(DeviceId.ToString("D"), first.StableHistoryKey);
+        var movedIdentity = new WindowsTemperatureIdentity(9, DeviceId, true);
+        Assert.Equal(first.StableHistoryKey, movedIdentity.HistoryKey); // номер диска не участвует
+        Assert.Null(new WindowsTemperatureIdentity(9, DeviceId).HistoryKey);
+        Assert.NotEqual(first.StableHistoryKey, new WindowsTemperatureIdentity(9, Guid.NewGuid(), true).HistoryKey);
+        fake = new Source { Page83 = true, Health = WindowsNvmeHealthQueryTests.ParseFixture(), ChangeIdentityOnFreshOpen = true };
+        Assert.Null(WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true).StableHistoryKey);
+    }
+
+    [Theory]
+    [InlineData(WindowsStorageBus.Ata)]
+    [InlineData(WindowsStorageBus.Sata)]
+    public void Diagnostics_AtaUsesOnlyDocumentedFailurePrediction(WindowsStorageBus bus)
+    {
+        var fake = new Source { Bus = bus, Predict = false };
+        Assert.Null(Read(fake).PredictFailure);
+        Assert.Equal(0, fake.PredictReads);
+        var result = WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true);
+        Assert.Equal(WindowsDiskTemperatureStatus.Observed, result.Status);
+        Assert.Equal<bool?>(false, result.PredictFailure);
+        Assert.Null(result.Health);
+        Assert.Null(result.StableHistoryKey);
+        Assert.Equal(0, fake.TemperatureReads);
+        Assert.Equal(0, fake.HealthReads);
+        Assert.Equal(1, fake.PredictReads);
+    }
+
+    [Fact]
+    public void PredictFailureParser_UsesOnlyDocumentedStatusAndExactBounds()
+    {
+        var data = new byte[516];
+        data.AsSpan(4).Fill(255);
+        Assert.Equal<bool?>(false, WindowsDiskTemperatureService.ParsePredictFailure(data));
+        BinaryPrimitives.WriteUInt32LittleEndian(data, 7);
+        Assert.Equal<bool?>(true, WindowsDiskTemperatureService.ParsePredictFailure(data));
+        Assert.Null(WindowsDiskTemperatureService.ParsePredictFailure(data.AsSpan(0,515)));
+        Assert.Null(WindowsDiskTemperatureService.ParsePredictFailure(new byte[517]));
+        var fake = new Source { Bus = WindowsStorageBus.Sata, Predict = true, ChangeIdentityOnFreshOpen = true };
+        Assert.Null(WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true).PredictFailure);
+        fake = new Source { Bus = WindowsStorageBus.Usb, Predict = true };
+        Assert.Null(WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake, includeHealth: true).PredictFailure);
+        Assert.Equal(0, fake.PredictReads);
+    }
+    
     private static WindowsDiskTemperatureObservation Read(Source fake) =>
         WindowsDiskTemperatureService.ReadFromSource(VolumeId, DiskNumber, fake);
 
@@ -200,6 +252,9 @@ public sealed class WindowsDiskTemperatureServiceTests
         public bool ChangeIdentityOnFreshOpen { get; set; }
         public IReadOnlyList<WindowsDiskTemperatureSensor>? Sensors { get; set; } = [new(0, 48)];
         public WindowsNvmeHealth? Health { get; set; }
+        public bool Page83 { get; set; }
+        public bool? Predict { get; set; }
+        public int PredictReads { get; private set; }
         public int HealthReads { get; private set; }
         public List<uint> OpenedDisks { get; } = [];
         public int Closed { get; private set; }
@@ -221,7 +276,7 @@ public sealed class WindowsDiskTemperatureServiceTests
 
         private sealed class Disk(Source source, uint number, Guid id) : IWindowsTemperatureDisk
         {
-            public WindowsTemperatureIdentity? ReadIdentity() => new WindowsTemperatureIdentity(number, id);
+            public WindowsTemperatureIdentity? ReadIdentity() => new WindowsTemperatureIdentity(number, id, source.Page83);
             public WindowsStorageBus? ReadBus() => source.Bus;
             public IReadOnlyList<WindowsDiskTemperatureSensor>? ReadTemperature()
             {
@@ -229,6 +284,7 @@ public sealed class WindowsDiskTemperatureServiceTests
                 return source.Sensors;
             }
             public WindowsNvmeHealth? ReadHealth() { source.HealthReads++; return source.Health; }
+            public bool? ReadPredictFailure() { source.PredictReads++; return source.Predict; }
             public void Dispose() => source.Closed++;
         }
     }

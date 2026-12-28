@@ -664,30 +664,140 @@ internal sealed class VolumeFileIndexPanel : UserControl
                 $"Все наблюдаемые потомки в снимке: файловых записей {recursiveFiles}, записей папок {recursiveFolders} · логически {recursiveBytes} (по путям, не физический объём)",
                 $"All observed descendants in snapshot: {recursiveFiles} file records, {recursiveFolders} folder records · {recursiveBytes} logical (by path, not physical allocation)") +
                 (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"));
+            var navigation = VolumeFileIndexNavigation.Project(result);
+            if (navigation is not null) AddNavigationTree(navigation, result, snapshot);
             if (result.Entries.Any(item => item.Kind == VolumeTraversalEntryKind.Directory))
             {
                 var map = new FolderTreemapView();
-                map.SetBrowsePage(result);
+                // Карта не должна предлагать неоднозначную папку, недоступную в дереве и таблице.
+                map.SetBrowsePage(result with { ChildFolders = result.ChildFolders.Where(child =>
+                    navigation?.Children.Any(node => node.IsNavigable && node.RelativePath == child.RelativePath) == true).ToArray() });
                 _browseMap = map;
                 map.SelectionChanged += path =>
                 {
-                    if (path is not null && CanSelect && ReferenceEquals(_browseMap, map) &&
-                        _browseMode && _descriptor == snapshot &&
-                        string.Equals(_folder, actualFolder, StringComparison.Ordinal))
-                        _ = BrowseAsync(0, path, snapshot);
+                    if (path is not null && ReferenceEquals(_browseMap, map) &&
+                        navigation?.Children.Any(node => node.IsNavigable && node.RelativePath == path) == true)
+                        OpenSnapshotFolder(path, snapshot, actualFolder);
                 };
                 _rows.Children.Add(map);
             }
-            var children = result.ChildFolders.ToDictionary(child => child.RelativePath, StringComparer.Ordinal);
-            foreach (var item in result.Entries)
-            {
-                children.TryGetValue(item.RelativePath, out var summary);
-                AddIndexRow(item, snapshot, summary);
-            }
+            AddBrowseTable(result, navigation, snapshot);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception) { if (CanPublish(cts)) _status.Text = StatusText(VolumeFileIndexStatus.Unavailable); }
         finally { End(cts); }
+    }
+
+    // Все три представления используют одну проверенную страницу и тот же checksum.
+    // Компоненты пути проверяются сервисом при переходе; не разрешаем пути на томе.
+    private void OpenSnapshotFolder(string path, VolumeFileIndexDescriptor snapshot, string activeFolder)
+    {
+        if (CanSelect && _browseMode && _descriptor == snapshot &&
+            string.Equals(_folder, activeFolder, StringComparison.Ordinal))
+            _ = BrowseAsync(0, path, snapshot);
+    }
+
+    private void AddNavigationTree(VolumeFileIndexNavigation navigation,
+        VolumeFileIndexBrowseResult page, VolumeFileIndexDescriptor snapshot)
+    {
+        var tree = new StackPanel { Spacing = 2 };
+        string current = page.CanonicalFolderPath!;
+        tree.Children.Add(Note(L("Ветка пути и наблюдаемые папки этой страницы. Родители проверяются при открытии.",
+            "Path branch and observed folders on this page. Ancestors are checked on open.")));
+        void AddNode(VolumeFileIndexNavigationNode node, int depth, bool isBranch)
+        {
+            string label = node.Label.Length == 0 ? L("Корень снимка", "Snapshot root") : node.Label;
+            var button = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = (node.IsCurrent ? "● " : isBranch ? "▾ " : "▸ ") + label,
+                    FontWeight = node.IsCurrent ? FontWeight.SemiBold : FontWeight.Normal,
+                    TextWrapping = TextWrapping.Wrap
+                },
+                Margin = new Thickness(Math.Min(depth, 5) * 12, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(5), IsEnabled = node.IsNavigable
+            };
+            button.Classes.Add("secondary-btn");
+            if (!node.IsCurrent && !node.IsNavigable)
+                ToolTip.SetTip(button, L("Неоднозначная папка. Переход недоступен.", "Ambiguous folder. Navigation unavailable."));
+            else ToolTip.SetTip(button, node.RelativePath.Length == 0 ? label : node.RelativePath);
+            button.Click += (_, _) => OpenSnapshotFolder(node.RelativePath, snapshot, current);
+            tree.Children.Add(button);
+        }
+        for (int i = 0; i < navigation.Branch.Count; i++)
+            AddNode(navigation.Branch[i], i, true);
+        foreach (var child in navigation.Children)
+            AddNode(child, navigation.Branch.Count, false);
+        if (navigation.Children.Count == 0)
+            tree.Children.Add(Note(L("На этой странице нет наблюдаемых дочерних папок.", "No observed child folders on this page.")));
+        _rows.Children.Add(new Expander
+        {
+            Header = L("Дерево папок · текущая ветка", "Folder tree · current branch"),
+            IsExpanded = false, Content = tree,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        });
+    }
+
+    private void AddBrowseTable(VolumeFileIndexBrowseResult page, VolumeFileIndexNavigation? navigation,
+        VolumeFileIndexDescriptor snapshot)
+    {
+        string current = page.CanonicalFolderPath!;
+        var children = page.ChildFolders.ToLookup(child => child.RelativePath, StringComparer.Ordinal);
+        var navigable = navigation?.Children.Where(child => child.IsNavigable)
+            .Select(child => child.RelativePath).ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+        var table = new StackPanel { Spacing = 3 };
+        Grid MakeRow(Control left, Control right)
+        {
+            var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+            grid.Children.Add(left);
+            Grid.SetColumn(right, 1);
+            grid.Children.Add(right);
+            return grid;
+        }
+        table.Children.Add(MakeRow(Note(L("Имя / тип", "Name / kind")), Note(L("Логический размер", "Logical length"))));
+        foreach (var entry in page.Entries)
+        {
+            string name = entry.RelativePath[(entry.RelativePath.LastIndexOf('/') + 1)..];
+            bool folder = entry.Kind == VolumeTraversalEntryKind.Directory;
+            VolumeFileIndexChildFolderSummary[] summary = folder ? children[entry.RelativePath].ToArray() : [];
+            long? bytes = folder ? summary.Length == 1 && !summary[0].Ambiguous ? summary[0].LogicalBytesByName : null : entry.LogicalBytes;
+            var entryLabel = new StackPanel { Spacing = 2 };
+            entryLabel.Children.Add(new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap, FontWeight = FontWeight.SemiBold });
+            if (folder)
+            {
+                entryLabel.Children.Add(Note(navigable.Contains(entry.RelativePath)
+                    ? L("Папка", "Folder")
+                    : L("Папка · переход недоступен", "Folder · navigation unavailable")));
+                if (summary.Length == 1 && !summary[0].Ambiguous)
+                {
+                    var child = summary[0];
+                    string files = child.ObservedFiles?.ToString("N0") ?? "—";
+                    string folders = child.ObservedDirectories?.ToString("N0") ?? "—";
+                    entryLabel.Children.Add(Note(L($"Наблюдаемые потомки: {files} файлов, {folders} папок",
+                        $"Observed descendants: {files} file records, {folders} folder records") +
+                        (snapshot.Complete ? "" : L(" · неполные данные", " · partial data"))));
+                }
+            }
+            else entryLabel.Children.Add(Note(L("Наблюдаемая файловая запись", "Observed file record")));
+            var right = Note(bytes is long value ? $"{value:N0} {L("Б", "B")}" : "—");
+            right.VerticalAlignment = VerticalAlignment.Center;
+            var row = MakeRow(entryLabel, right);
+            if (folder && navigable.Contains(entry.RelativePath))
+            {
+                var open = new Button
+                {
+                    Content = row, Padding = new Thickness(5),
+                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+                open.Classes.Add("secondary-btn");
+                open.Click += (_, _) => OpenSnapshotFolder(entry.RelativePath, snapshot, current);
+                table.Children.Add(open);
+            }
+            else table.Children.Add(new Border { Child = row, Padding = new Thickness(5) });
+        }
+        _rows.Children.Add(table);
     }
 
     private void AddIndexRow(VolumeFileIndexEntry item, VolumeFileIndexDescriptor snapshot,
