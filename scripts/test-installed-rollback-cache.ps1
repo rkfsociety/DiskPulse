@@ -15,7 +15,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$to
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Write-UpdateLog','Write-FailureMarker','Clear-FailureMarker','Get-Sha256','Test-StrictVersion','Assert-RegularPath','Open-SafeDirectory','Read-BoundedJson','Write-AtomicJson',
     'New-SetupReceipt','Assert-SetupReceipt','Assert-SetupBytes','Copy-SetupBytes','Read-CachePair','Copy-CachedSetup',
-    'Write-CachePair','Assert-CacheDestination','Publish-CachePair','Save-VerifiedSetup','Read-ExactCachePair','Get-VerifiedCacheInventory',
+    'Write-CachePair','Assert-CacheDestination','Publish-CachePair','Save-VerifiedArchiveSetup','Save-VerifiedSetup','Read-ExactCachePair','Get-VerifiedCacheInventory',
     'Assert-NoPortableTransaction','Assert-InstalledFileVersion','Assert-InstalledVersion','Assert-CacheReady','Assert-SameCacheReceipt','Assert-RetainedCachePairs','Retire-ConfirmedCachePairs','Set-TransactionPhase',
     'Test-HealthReceipt','Publish-NewCacheAfterHealth','Remove-OwnPair','Remove-ResolvedStage','Assert-CommittedStageJournal','Complete-CommittedStage')) {
     $function = @($ast.FindAll({ param($node)
@@ -125,6 +125,63 @@ try {
     $script:fixtureDigestMode = 'invalid'
     Assert-Rejected { Save-VerifiedSetup '0.1.35' (Join-Path $fixture 'bad-digest.exe') $old } 'Неверный API digest не должен скрываться корректным sidecar.'
     $script:fixtureDigestMode = 'api'
+    # Точная копия предыдущего установщика в целевом релизе. Старый endpoint
+    # недоступен: fixture разрешает только запрос целевого релиза.
+    $originalReleaseReader = (Get-Item Function:\Invoke-RestMethod).ScriptBlock
+    $originalDownload = (Get-Item Function:\Save-BoundedDownload).ScriptBlock
+    $originalPeVersion = (Get-Item Function:\Assert-InstalledFileVersion).ScriptBlock
+    $script:fixtureArchiveMode = 'valid'
+    $script:fixtureArchiveReads = 0
+    function Invoke-RestMethod {
+        param([string]$Uri, $Headers, [int]$TimeoutSec)
+        if ($Uri -cne 'https://api.github.com/repos/rkfsociety/DiskPulse/releases/tags/v0.1.41') { throw 'Старый endpoint недоступен.' }
+        $script:fixtureArchiveReads++
+        $name = 'DiskPulse-rollback-0.1.35-Setup.exe'
+        $hash = (Get-Sha256 $old).ToLowerInvariant()
+        $asset = [pscustomobject]@{
+            name=$name; size=64; digest="sha256:$hash"
+            browser_download_url="https://github.com/rkfsociety/DiskPulse/releases/download/v0.1.41/$name"
+        }
+        switch ($script:fixtureArchiveMode) {
+            'wrong-url' { $asset.browser_download_url = "https://github.com/rkfsociety/DiskPulse/releases/download/v0.1.40/$name" }
+            'wrong-hash' { $asset.digest = 'sha256:' + ('a' * 64) }
+            'no-digest' { $asset.digest = $null }
+            'wrong-size' { $asset.size = 65 }
+        }
+        $assets = @($asset)
+        if ($script:fixtureArchiveMode -ceq 'missing') { $assets = @() }
+        if ($script:fixtureArchiveMode -ceq 'duplicate') { $assets = @($asset,$asset) }
+        $tag = if ($script:fixtureArchiveMode -ceq 'wrong-tag') { 'v0.1.40' } else { 'v0.1.41' }
+        return [pscustomobject]@{tag_name=$tag; draft=$false; prerelease=$false; assets=$assets}
+    }
+    function Save-BoundedDownload([string]$url, [string]$destination, [long]$expectedSize) {
+        if ($url -cne 'https://github.com/rkfsociety/DiskPulse/releases/download/v0.1.41/DiskPulse-rollback-0.1.35-Setup.exe' -or $expectedSize -ne 64) {
+            throw 'Неожиданный архив fixture.'
+        }
+        [IO.File]::Copy($old,$destination)
+    }
+    # Synthetic byte fixture не является PE; настоящий PE checker уже проверен
+    # выше на системном файле и выполняется в post-publication integration.
+    function Assert-InstalledFileVersion([string]$file, [string]$releaseVersion) {
+        Assert-True ([IO.File]::Exists($file) -and $releaseVersion -ceq '0.1.35') 'Неверная версия PE-проверки fixture.'
+    }
+    $archivePath = Join-Path $fixture 'archived.exe'
+    $archiveReceipt = Save-VerifiedArchiveSetup '0.1.35' '0.1.41' $archivePath
+    Assert-True ($archiveReceipt.sha256 -ceq $oldReceipt.sha256 -and
+        $archiveReceipt.sourceTag -ceq 'v0.1.35' -and (Get-Sha256 $archivePath) -eq (Get-Sha256 $old)) 'Архив не сохранил оригинальный пакет.'
+    foreach ($case in @('wrong-url','wrong-hash','no-digest','wrong-size','duplicate','wrong-tag')) {
+        $script:fixtureArchiveMode = $case
+        Assert-Rejected { Save-VerifiedArchiveSetup '0.1.35' '0.1.41' (Join-Path $fixture "archive-$case.exe") } "Некорректный архив принят: $case."
+    }
+    $script:fixtureArchiveMode = 'missing'
+    $absent = Join-Path $fixture 'archive-missing.exe'
+    Assert-True ($null -eq (Save-VerifiedArchiveSetup '0.1.35' '0.1.41' $absent) -and ![IO.File]::Exists($absent)) 'Отсутствующий архив создал пакет.'
+    $readsBefore = $script:fixtureArchiveReads
+    Assert-Rejected { Save-VerifiedArchiveSetup '0.1.41' '0.1.41' (Join-Path $fixture 'same-version.exe') } 'Принят архив текущей версии.'
+    Assert-True ($script:fixtureArchiveReads -eq $readsBefore) 'Вызван архив без допустимого старого пакета.'
+    Set-Item Function:\Invoke-RestMethod $originalReleaseReader
+    Set-Item Function:\Save-BoundedDownload $originalDownload
+    Set-Item Function:\Assert-InstalledFileVersion $originalPeVersion
     $oldPair = Join-Path $cache '0.1.35'
     Write-CachePair $oldPair $old $oldReceipt
     $copiedReceipt = Copy-CachedSetup $cache '0.1.35' $copy

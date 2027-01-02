@@ -1,0 +1,49 @@
+name: Installed archive updater integration
+
+# Post-publication proof of the actual external B helper on a manual A install.
+# Dispatch the exact v0.1.41 tag; never run on a user computer.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diskpulse-installed-archive-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  archived-fixtures:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify preserved historical installer and sidecar bytes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./scripts/test-archived-installer-fixtures.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  installed-archive:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [ArchiveSuccess, ArchiveRejectHealth]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Test real external helper using exact published rollback archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -MTA -ExecutionPolicy Bypass -File ./scripts/test-installed-rollback-archive-integration.ps1 -Scenario $env:FIXTURE_SCENARIO
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

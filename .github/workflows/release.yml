@@ -240,6 +240,9 @@ jobs:
           name: release-files-linux
           path: release-files
 
+      - name: Test release rollback archive planning
+        run: node --test tests/release-rollback-archive.test.mjs
+
       - name: Publish release with committed Russian notes
         uses: actions/github-script@v9
         env:
@@ -249,6 +252,9 @@ jobs:
           script: |
             const fs = await import('node:fs/promises');
             const path = await import('node:path');
+            const { createHash } = await import('node:crypto');
+            const { pathToFileURL } = await import('node:url');
+            const { prepareRollbackArchives, resolveTagCommit, rollbackIndexName } = await import(pathToFileURL(path.resolve('scripts/release-rollback-archive.mjs')).href);
             const { owner, repo } = context.repo;
             const version = process.env.VERSION;
             const parseVersion = value => {
@@ -273,6 +279,15 @@ jobs:
               github.paginate(github.rest.git.listMatchingRefs, { owner, repo, ref: 'tags/v' }),
               github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 })
             ]);
+            // The archive may eventually contain more than the embedded asset page.
+            for (const previous of releases) {
+              previous.assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+                owner, repo, release_id: previous.id, per_page: 100
+              });
+            }
+            const archivePlan = await prepareRollbackArchives({
+              github, owner, repo, version, commit: context.sha, refs, releases, destination: 'release-files/rollback'
+            });
             const versionTags = refs.map(ref => {
               const name = ref.ref.slice('refs/tags/'.length);
               const parsed = parseVersion(name);
@@ -290,6 +305,13 @@ jobs:
 
             let release = releases.find(item => item.tag_name === tagName);
             let createdRelease = false;
+            const existingTagCommit = await resolveTagCommit(github, owner, repo, tagName, true);
+            if (existingTagCommit !== null && existingTagCommit !== context.sha) {
+              throw new Error("Tag already points at another commit.");
+            }
+            if (release && (release.target_commitish !== context.sha || (!release.draft && existingTagCommit !== context.sha))) {
+              throw new Error("Existing release differs from exact source commit.");
+            }
             if (release && normalizeBody(release.body) !== normalizeBody(releaseBody)) {
               throw new Error("Existing release description differs from committed notes. A published version is not silently rewritten.");
             }
@@ -301,7 +323,7 @@ jobs:
                 target_commitish: context.sha,
                 name: tagName,
                 body: releaseBody,
-                draft: false,
+                draft: true,
                 prerelease: false
               });
               release = response.data;
@@ -339,31 +361,65 @@ jobs:
                 `diskpulse-module-${version}-linux-x64.zip`,
                 `diskpulse-module-${version}-linux-x64.zip.sha256`,
                 `diskpulse-module-${version}-linux-arm64.zip`,
-                `diskpulse-module-${version}-linux-arm64.zip.sha256`
+                `diskpulse-module-${version}-linux-arm64.zip.sha256`,
+                rollbackIndexName,
+                ...archivePlan.map(item => item.name)
               ];
+              const expected = new Map();
 
               for (const name of assetNames) {
-                if (release.assets.some(existing => existing.name === name)) continue;
                 const filePath = await findAssetPath('release-files', name);
                 if (!filePath) throw new Error(`Missing downloaded release asset: ${name}`);
                 const data = await fs.readFile(filePath);
+                const digest = 'sha256:' + createHash('sha256').update(data).digest('hex');
+                expected.set(name, {size: data.length, digest});
+                const archives = archivePlan.filter(item => item.name === name);
+                if (archives.length > 1 || (archives.length === 1 &&
+                    (archives[0].size !== data.length || 'sha256:' + archives[0].sha256 !== digest))) {
+                  throw new Error(`Rollback archive differs from verified source: ${name}`);
+                }
+                const existing = release.assets.filter(item => item.name === name);
+                if (existing.length) {
+                  if (existing.length !== 1 || existing[0].state !== 'uploaded' ||
+                      existing[0].size !== data.length || existing[0].digest !== digest) {
+                    throw new Error(`Existing release asset differs: ${name}`);
+                  }
+                  continue;
+                }
+                if (!release.draft) throw new Error(`Published release is incomplete: ${name}`);
                 await github.rest.repos.uploadReleaseAsset({
-                  owner,
-                  repo,
-                  release_id: release.id,
-                  name,
-                  data,
+                  owner, repo, release_id: release.id, name, data,
                   headers: {
                     'content-type': 'application/octet-stream',
                     'content-length': data.length
                   }
                 });
               }
+              const verifyAssets = async () => {
+                const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+                  owner, repo, release_id: release.id, per_page: 100
+                });
+                for (const [name, record] of expected) {
+                  const actual = assets.filter(item => item.name === name);
+                  if (actual.length !== 1 || actual[0].state !== 'uploaded' ||
+                      actual[0].size !== record.size || actual[0].digest !== record.digest) {
+                    throw new Error(`Release asset verification failed: ${name}`);
+                  }
+                }
+              };
+              await verifyAssets();
+              if (release.draft) {
+                // A failed publish request may have succeeded remotely; keep the draft/public record for inspection.
+                createdRelease = false;
+                await github.rest.repos.updateRelease({
+                  owner, repo, release_id: release.id, draft: false, make_latest: 'true'
+                });
+              }
+              await verifyAssets();
             } catch (error) {
               if (createdRelease) {
                 try {
                   await github.rest.repos.deleteRelease({ owner, repo, release_id: release.id });
-                  await github.rest.git.deleteRef({ owner, repo, ref: `tags/${tagName}` });
                 } catch (cleanupError) {
                   core.warning(`Could not roll back the incomplete release: ${cleanupError.message}`);
                 }
@@ -372,8 +428,12 @@ jobs:
             }
 
             const published = await github.rest.repos.getRelease({ owner, repo, release_id: release.id });
-            if (published.data.tag_name !== tagName || published.data.draft !== false || published.data.prerelease !== false ||
+            if (published.data.target_commitish !== context.sha ||
+                await resolveTagCommit(github, owner, repo, tagName) !== context.sha ||
+                published.data.tag_name !== tagName || published.data.draft !== false || published.data.prerelease !== false ||
                 normalizeBody(published.data.body) !== normalizeBody(releaseBody)) {
-              throw new Error("Published release description differs from committed notes.");
+              throw new Error("Published release source/tag or description differs from committed source.");
             }
-            core.notice("Release description verified against committed notes. Previous releases and tags are preserved.");
+            const latest = await github.rest.repos.getLatestRelease({ owner, repo });
+            if (latest.data.id !== release.id || latest.data.tag_name !== tagName) throw new Error("Latest release is not the verified publication.");
+            core.notice("Release description and rollback archives verified. Previous releases and tags retained for migration acceptance.");

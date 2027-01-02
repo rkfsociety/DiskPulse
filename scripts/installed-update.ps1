@@ -267,6 +267,36 @@ function Save-BoundedDownload([string]$url, [string]$destination, [long]$expecte
         } finally { $response.Dispose() }
     } finally { $timeout.Dispose(); $client.Dispose() }
 }
+# В новых выпусках точная копия старого setup входит в целевой релиз.
+# При отсутствии подтверждённого локального кэша используется только этот
+# архив, без зависимости от сохранения исторического GitHub Release.
+function Save-VerifiedArchiveSetup([string]$releaseVersion, [string]$archiveReleaseVersion, [string]$destination) {
+    if (!(Test-StrictVersion $releaseVersion) -or !(Test-StrictVersion $archiveReleaseVersion) -or
+        [version]$releaseVersion -ge [version]$archiveReleaseVersion) { throw 'Некорректная версия архива отката.' }
+    $headers = @{ 'User-Agent' = 'PulseFam-InstalledUpdater'; Accept = 'application/vnd.github+json' }
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rkfsociety/$Product/releases/tags/v$archiveReleaseVersion" -Headers $headers -TimeoutSec 60
+    $name = "DiskPulse-rollback-$releaseVersion-Setup.exe"
+    $url = "https://github.com/rkfsociety/$Product/releases/download/v$archiveReleaseVersion/$name"
+    $asset = @($release.assets | Where-Object name -CEQ $name)
+    if ($release.tag_name -isnot [string] -or $release.tag_name -cne "v$archiveReleaseVersion" -or
+        $release.draft -isnot [bool] -or $release.prerelease -isnot [bool] -or $release.draft -ne $false -or $release.prerelease -ne $false -or
+        $null -eq $release.assets -or $release.assets -isnot [array]) { throw 'Некорректный целевой релиз архива.' }
+    if ($asset.Count -eq 0) { return $null }
+    if ($asset.Count -ne 1 -or $asset[0].name -isnot [string] -or $asset[0].name -cne $name -or
+        $asset[0].browser_download_url -isnot [string] -or $asset[0].browser_download_url -cne $url -or
+        ($asset[0].size -isnot [int] -and $asset[0].size -isnot [long]) -or
+        [long]$asset[0].size -lt 1 -or [long]$asset[0].size -gt $MaxSetupBytes -or
+        $asset[0].digest -isnot [string] -or $asset[0].digest -cnotmatch '^sha256:([a-fA-F0-9]{64})$') {
+        throw 'Архив точного установщика отката отсутствует или некорректен.'
+    }
+    # sourceTag сохраняет исходную версию пакета; копию подтверждает GitHub digest.
+    # Публикация переносит только ранее верифицированные оригинальные байты.
+    $receipt = New-SetupReceipt $releaseVersion ([long]$asset[0].size) ($asset[0].digest.Substring(7)) 'github-api'
+    Save-BoundedDownload $url $destination ([long]$receipt.byteSize)
+    Assert-SetupBytes $destination $receipt
+    Assert-InstalledFileVersion $destination $releaseVersion
+    return $receipt
+}
 function Save-VerifiedSetup([string]$releaseVersion, [string]$destination, [string]$source) {
     if (!(Test-StrictVersion $releaseVersion)) { throw 'Некорректный тег установщика.' }
     $headers = @{ 'User-Agent' = 'PulseFam-InstalledUpdater'; Accept = 'application/vnd.github+json' }
@@ -677,9 +707,16 @@ try {
     $newSetup = Join-Path $work 'new.exe'
     $oldReceipt = Copy-CachedSetup $cacheRoot $previous $oldSetup
     if ($null -eq $oldReceipt) {
-        # Миграционный fallback только к точному старому официальному релизу.
-        $oldReceipt = Save-VerifiedSetup $previous $oldSetup
-        Write-UpdateLog "Предыдущий установщик получен из официального релиза и проверен."
+        # Архив строго предыдущей версии из точного целевого выпуска.
+        $oldReceipt = Save-VerifiedArchiveSetup $previous $Version $oldSetup
+        if ($null -eq $oldReceipt) {
+            # Только отсутствие точного архива допускает официальный старый релиз.
+            # Некорректные метаданные/байты архива не скрываются fallback.
+            $oldReceipt = Save-VerifiedSetup $previous $oldSetup
+            Write-UpdateLog "Предыдущий установщик получен из официального релиза и проверен."
+        } else {
+            Write-UpdateLog "Предыдущий установщик получен из точного архива целевого релиза и проверен."
+        }
     } else { Write-UpdateLog "Предыдущий установщик проверен из локального кэша." }
     $newReceipt = Save-VerifiedSetup $Version $newSetup $SetupPath
     Assert-CacheDestination $cacheRoot $newReceipt

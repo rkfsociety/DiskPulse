@@ -1,0 +1,38 @@
+{
+  "0.1.35": {
+    "size": 59184694,
+    "sha256": "c7d2b05773cfc24d67b9bcfb539212b2e6e1f529ec89bea24b4d0dca7a39c9f2",
+    "sidecarSha256": "29ea00965bdcea331bd001b4bac3f971269c9f3f39c009f893a7dbcd05100e6d",
+    "sourceCommit": "7b155e7125675352f63f5eeb890f2250d8737bc9"
+  },
+  "0.1.36": {
+    "size": 59201357,
+    "sha256": "b2e5e6ea382c9bf460906efee2b7c2ff6408c4dcc09feb8bdac1097318d2ea6b",
+    "sidecarSha256": "2dff857c99a1932f4fd3192d64d25edf0e616b1fc2e8fdb814f25111dc4b638e",
+    "sourceCommit": "6700d088b9575ed2e8e56c99fbb3acca458afc4a"
+  },
+  "0.1.37": {
+    "size": 59208082,
+    "sha256": "a43946cc5cd8fb5a0ea013c8c1f7906e427420e767bf2941c06fdddd3a74dd9a",
+    "sidecarSha256": "4f8f4439c58b0d9b7a5a9746c1993820208255947a4539933d53db8806a35c3d",
+    "sourceCommit": "1aa7d7e32e157a69e5c29778f1e15a27153184f1"
+  },
+  "0.1.38": {
+    "size": 59242469,
+    "sha256": "b05421653579c4810bbd10a059dcca5079be3613fcb54bd8339f054e7b809fee",
+    "sidecarSha256": "5d5cbeb98c11afe183a925f07e7137435f3c68bd53d817238ef68213cbb2ec44",
+    "sourceCommit": "2c0cda7c9d301dc2854c4f58d41200d4c59d8cb1"
+  },
+  "0.1.39": {
+    "size": 59299155,
+    "sha256": "28ef02d54b5c9268b9c7774519dd3f9d245ac095bbd5655272672b68f47185b9",
+    "sidecarSha256": "c0184ce4851df02ebf042876a7474480d0af65c0e2c56b253adeec9534be5e05",
+    "sourceCommit": "5ee5548f02e42fff3c4f4266173b58b16040eaf8"
+  },
+  "0.1.40": {
+    "size": 59309211,
+    "sha256": "4fcefcad707aaf04186d244d6693b130c71fe98c6ca5f83518c223e22322b6b0",
+    "sidecarSha256": "c967f647e4db2f1be3800177a4d8862f368c224c611c9aa016efdda02542a12b",
+    "sourceCommit": "88f788db013404e9af8a954ce69f8ab430f9351f"
+  }
+}
